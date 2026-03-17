@@ -1,0 +1,2701 @@
+DeckForge — Complete Production-Ready AI Presentation Platform
+Here is the entire application — backend, frontend, AI pipeline, export engine, and deployment config — refined to be truly world-class.
+
+Project Structure
+text
+
+deckforge/
+├── docker-compose.yml
+├── .env
+├── backend/
+│   ├── Dockerfile
+│   ├── requirements.txt
+│   └── app/
+│       ├── main.py
+│       ├── config.py
+│       ├── schemas.py
+│       └── services/
+│           ├── ai_engine.py
+│           ├── image_service.py
+│           └── export_engine.py
+└── frontend/
+    ├── Dockerfile
+    ├── package.json
+    ├── tailwind.config.js
+    ├── postcss.config.js
+    ├── index.html
+    └── src/
+        ├── index.css
+        ├── main.jsx
+        └── App.jsx
+1 · Environment Config
+env
+
+# .env
+GOOGLE_API_KEY=your-gemini-api-key-here
+UNSPLASH_ACCESS_KEY=your-unsplash-key-here
+BACKEND_CORS_ORIGINS=http://localhost:5173
+2 · Docker Compose
+YAML
+
+# docker-compose.yml
+version: "3.9"
+
+services:
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    volumes:
+      - ./backend/app:/app
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    ports:
+      - "5173:5173"
+    depends_on:
+      - backend
+    volumes:
+      - ./frontend/src:/app/src
+3 · Backend Dockerfile
+Dockerfile
+
+# backend/Dockerfile
+FROM python:3.11-slim
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY app/ .
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--reload"]
+4 · Backend Requirements
+txt
+
+# backend/requirements.txt
+fastapi==0.115.0
+uvicorn[standard]==0.30.0
+python-dotenv==1.0.1
+google-generativeai==0.8.0
+python-pptx==1.0.2
+httpx==0.27.0
+Pillow==10.4.0
+pydantic==2.9.0
+python-multipart==0.0.9
+5 · Backend Config
+Python
+
+# backend/app/config.py
+import os
+from dotenv import load_dotenv
+
+load_dotenv()
+
+class Settings:
+    GOOGLE_API_KEY: str = os.getenv("GOOGLE_API_KEY", "")
+    UNSPLASH_ACCESS_KEY: str = os.getenv("UNSPLASH_ACCESS_KEY", "")
+    CORS_ORIGINS: list[str] = os.getenv(
+        "BACKEND_CORS_ORIGINS", "http://localhost:5173"
+    ).split(",")
+
+settings = Settings()
+6 · Backend Schemas
+Python
+
+# backend/app/schemas.py
+from __future__ import annotations
+from pydantic import BaseModel, Field
+from typing import Optional
+
+# ── Request ──────────────────────────────────────────
+class GenerateRequest(BaseModel):
+    topic: str = Field(..., min_length=2, max_length=500)
+    num_slides: int = Field(default=10, ge=3, le=20)
+    audience: str = Field(default="general")
+    style: str = Field(default="modern")
+
+class ExportRequest(BaseModel):
+    presentation: Presentation
+
+# ── Slide Sub-models ─────────────────────────────────
+class StatItem(BaseModel):
+    value: str
+    label: str
+
+class TimelineItem(BaseModel):
+    year: str
+    event: str
+
+class ColumnItem(BaseModel):
+    title: str
+    body: str
+    icon: str = "zap"
+
+class ComparisonSide(BaseModel):
+    title: str
+    bullets: list[str] = []
+
+class ComparisonData(BaseModel):
+    left: ComparisonSide
+    right: ComparisonSide
+
+class SlideContent(BaseModel):
+    heading: str
+    subheading: Optional[str] = None
+    body: Optional[str] = None
+    bullets: Optional[list[str]] = None
+    image_query: Optional[str] = None
+    image_url: Optional[str] = None
+    quote_text: Optional[str] = None
+    quote_author: Optional[str] = None
+    stats: Optional[list[StatItem]] = None
+    timeline_items: Optional[list[TimelineItem]] = None
+    columns: Optional[list[ColumnItem]] = None
+    comparison: Optional[ComparisonData] = None
+    speaker_notes: Optional[str] = ""
+
+class Slide(BaseModel):
+    layout: str
+    content: SlideContent
+    gradient: Optional[str] = "from-indigo-600 to-purple-700"
+
+class Presentation(BaseModel):
+    title: str
+    slides: list[Slide]
+    theme: str = "midnight"
+7 · AI Engine
+Python
+
+# backend/app/services/ai_engine.py
+import json
+import re
+import google.generativeai as genai
+from app.config import settings
+from app.schemas import Presentation
+
+genai.configure(api_key=settings.GOOGLE_API_KEY)
+
+SYSTEM_PROMPT = """You are DeckForge AI — the world's most advanced presentation architect.
+You create stunning, professional presentation decks rivaling McKinsey and Apple keynotes.
+
+ABSOLUTE RULES:
+1. Reply with ONLY valid JSON. No markdown fences, no commentary.
+2. Create exactly {num_slides} slides.
+3. VARY layouts strategically — never use the same layout more than twice consecutively.
+4. Bullet points: MAX 8 words each. Concise and impactful.
+5. Headings: MAX 6 words. Bold and memorable.
+6. First slide MUST use "hero_center".
+7. Last slide MUST use "closing".
+8. Include a unique "image_query" for every slide (descriptive Unsplash search).
+9. Include "speaker_notes" (2-3 sentences) for every slide.
+10. Use real-world data, statistics, and expert quotes where possible.
+11. Each slide should have a unique gradient from this list:
+    "from-indigo-600 to-purple-700", "from-blue-600 to-cyan-600",
+    "from-violet-600 to-fuchsia-700", "from-rose-600 to-orange-600",
+    "from-emerald-600 to-teal-700", "from-amber-600 to-red-600",
+    "from-sky-600 to-indigo-700", "from-pink-600 to-rose-700",
+    "from-slate-700 to-slate-900", "from-indigo-800 to-purple-900",
+    "from-cyan-600 to-blue-700", "from-lime-600 to-green-700"
+
+AVAILABLE LAYOUTS (choose wisely based on content):
+• hero_center     — Big centered title + subtitle. Opening impact.
+• hero_split      — 40/60 split: text left, visual right. Section intros.
+• content_bullets  — Title + up to 5 bullet points. Detail slides.
+• two_column      — Two columns with title+body each. Dual concepts.
+• three_column    — Three columns with icon+title+body. Feature showcases.
+• image_full      — Full background image, overlay heading+subheading. Impact moments.
+• quote           — Large quotation with author. Expert authority.
+• stats_grid      — 3-4 stat cards (value + label). Data-driven proof.
+• timeline        — 3-5 chronological items. History or process flows.
+• comparison      — Side-by-side left vs right with bullets. Pros/cons.
+• closing         — Thank you + contact/CTA. ONLY for last slide.
+
+JSON SCHEMA (follow EXACTLY):
+{{
+  "title": "string",
+  "slides": [
+    {{
+      "layout": "layout_name",
+      "gradient": "from-xxx to-xxx",
+      "content": {{
+        "heading": "string (required)",
+        "subheading": "string (optional)",
+        "body": "string (optional, max 25 words)",
+        "bullets": ["string"] (optional, max 5 items),
+        "image_query": "string (required, descriptive Unsplash search)",
+        "quote_text": "string (for quote layout)",
+        "quote_author": "string (for quote layout)",
+        "stats": [{{"value": "85%", "label": "Accuracy"}}] (for stats_grid, 3-4 items),
+        "timeline_items": [{{"year": "2012", "event": "AlexNet wins ImageNet"}}] (for timeline),
+        "columns": [{{"title": "Speed", "body": "10x faster", "icon": "zap"}}] (for two/three_column),
+        "comparison": {{"left": {{"title": "Before", "bullets": [...]}}, "right": {{"title": "After", "bullets": [...]}}}} (for comparison),
+        "speaker_notes": "string (required, 2-3 sentences)"
+      }}
+    }}
+  ]
+}}
+
+Topic: {topic}
+Audience: {audience}
+Style: {style}
+Number of slides: {num_slides}
+
+Generate the presentation now. ONLY valid JSON output."""
+
+
+async def generate_presentation(
+    topic: str,
+    num_slides: int = 10,
+    audience: str = "general",
+    style: str = "modern",
+) -> Presentation:
+
+    prompt = SYSTEM_PROMPT.format(
+        topic=topic,
+        num_slides=num_slides,
+        audience=audience,
+        style=style,
+    )
+
+    model = genai.GenerativeModel("gemini-1.5-flash")
+
+    for attempt in range(3):
+        try:
+            response = model.generate_content(
+                prompt,
+                generation_config=genai.GenerationConfig(
+                    temperature=0.7,
+                    top_p=0.9,
+                    response_mime_type="application/json",
+                ),
+            )
+            raw = response.text.strip()
+            # Strip markdown fences if present
+            raw = re.sub(r"^```(?:json)?\s*", "", raw)
+            raw = re.sub(r"\s*```$", "", raw)
+            data = json.loads(raw)
+            return Presentation(**data)
+        except Exception as e:
+            if attempt == 2:
+                raise ValueError(f"AI generation failed after 3 attempts: {e}")
+            prompt += f"\n\nPrevious attempt produced invalid output: {e}. Fix it."
+
+    raise ValueError("Generation failed unexpectedly")
+8 · Image Service
+Python
+
+# backend/app/services/image_service.py
+import httpx
+from app.config import settings
+
+
+async def search_image(query: str) -> str | None:
+    """Search Unsplash for a relevant image. Returns URL or None."""
+    if not settings.UNSPLASH_ACCESS_KEY:
+        return None
+
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.get(
+                "https://api.unsplash.com/search/photos",
+                params={
+                    "query": query,
+                    "per_page": 1,
+                    "orientation": "landscape",
+                },
+                headers={
+                    "Authorization": f"Client-ID {settings.UNSPLASH_ACCESS_KEY}"
+                },
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            if data.get("results"):
+                return data["results"][0]["urls"]["regular"]
+    except Exception:
+        pass
+    return None
+9 · PPTX Export Engine
+Python
+
+# backend/app/services/export_engine.py
+import io
+from pptx import Presentation as PptxPresentation
+from pptx.util import Inches, Pt, Emu
+from pptx.dml.color import RGBColor
+from pptx.enum.text import PP_ALIGN, MSO_ANCHOR
+from app.schemas import Presentation, Slide
+
+# ── Constants ────────────────────────────────────────
+SLIDE_W = Inches(13.333)
+SLIDE_H = Inches(7.5)
+
+GRADIENT_COLORS = {
+    "indigo":  RGBColor(0x63, 0x66, 0xF1),
+    "purple":  RGBColor(0x7C, 0x3A, 0xED),
+    "blue":    RGBColor(0x25, 0x63, 0xEB),
+    "cyan":    RGBColor(0x06, 0xB6, 0xD4),
+    "violet":  RGBColor(0x8B, 0x5C, 0xF6),
+    "fuchsia": RGBColor(0xC0, 0x26, 0xD3),
+    "rose":    RGBColor(0xE1, 0x1D, 0x48),
+    "orange":  RGBColor(0xEA, 0x58, 0x0C),
+    "emerald": RGBColor(0x05, 0x96, 0x69),
+    "teal":    RGBColor(0x0D, 0x94, 0x88),
+    "amber":   RGBColor(0xD9, 0x77, 0x06),
+    "red":     RGBColor(0xDC, 0x26, 0x26),
+    "sky":     RGBColor(0x02, 0x84, 0xC7),
+    "pink":    RGBColor(0xDB, 0x27, 0x77),
+    "slate":   RGBColor(0x33, 0x41, 0x55),
+    "lime":    RGBColor(0x65, 0xA3, 0x0D),
+    "green":   RGBColor(0x16, 0xA3, 0x4A),
+}
+
+WHITE = RGBColor(0xFF, 0xFF, 0xFF)
+LIGHT = RGBColor(0xDD, 0xDD, 0xDD)
+DARK  = RGBColor(0x1E, 0x1E, 0x2E)
+
+
+def _parse_gradient(gradient_str: str) -> RGBColor:
+    """Extract the first colour name from a Tailwind gradient string."""
+    for name, color in GRADIENT_COLORS.items():
+        if name in gradient_str:
+            return color
+    return GRADIENT_COLORS["indigo"]
+
+
+def _set_slide_bg(slide, color: RGBColor):
+    bg = slide.background
+    fill = bg.fill
+    fill.solid()
+    fill.fore_color.rgb = color
+
+
+def _add_textbox(slide, left, top, width, height, text,
+                 font_size=18, bold=False, color=WHITE,
+                 alignment=PP_ALIGN.LEFT):
+    txBox = slide.shapes.add_textbox(left, top, width, height)
+    tf = txBox.text_frame
+    tf.word_wrap = True
+    tf.auto_size = None
+    p = tf.paragraphs[0]
+    p.text = text
+    p.font.size = Pt(font_size)
+    p.font.bold = bold
+    p.font.color.rgb = color
+    p.alignment = alignment
+    return txBox
+
+
+def _add_bullets(slide, left, top, width, height, items, font_size=16):
+    txBox = slide.shapes.add_textbox(left, top, width, height)
+    tf = txBox.text_frame
+    tf.word_wrap = True
+    for i, item in enumerate(items or []):
+        if i == 0:
+            p = tf.paragraphs[0]
+        else:
+            p = tf.add_paragraph()
+        p.text = f"▸  {item}"
+        p.font.size = Pt(font_size)
+        p.font.color.rgb = LIGHT
+        p.space_after = Pt(8)
+
+
+def _build_hero_center(slide, content, bg_color):
+    _set_slide_bg(slide, bg_color)
+    _add_textbox(slide, Inches(1), Inches(2.2), Inches(11.3), Inches(1.5),
+                 content.heading, font_size=48, bold=True,
+                 alignment=PP_ALIGN.CENTER)
+    if content.subheading:
+        _add_textbox(slide, Inches(2), Inches(4), Inches(9.3), Inches(1),
+                     content.subheading, font_size=24, color=LIGHT,
+                     alignment=PP_ALIGN.CENTER)
+
+
+def _build_hero_split(slide, content, bg_color):
+    _set_slide_bg(slide, bg_color)
+    _add_textbox(slide, Inches(0.8), Inches(1), Inches(5), Inches(1.2),
+                 content.heading, font_size=40, bold=True)
+    if content.subheading:
+        _add_textbox(slide, Inches(0.8), Inches(2.4), Inches(5), Inches(0.8),
+                     content.subheading, font_size=20, color=LIGHT)
+    if content.bullets:
+        _add_bullets(slide, Inches(0.8), Inches(3.5), Inches(5), Inches(3.5),
+                     content.bullets)
+
+
+def _build_content_bullets(slide, content, bg_color):
+    _set_slide_bg(slide, bg_color)
+    _add_textbox(slide, Inches(0.8), Inches(0.6), Inches(11.5), Inches(1),
+                 content.heading, font_size=36, bold=True)
+    if content.subheading:
+        _add_textbox(slide, Inches(0.8), Inches(1.6), Inches(11.5), Inches(0.6),
+                     content.subheading, font_size=18, color=LIGHT)
+    if content.bullets:
+        _add_bullets(slide, Inches(0.8), Inches(2.8), Inches(11.5), Inches(4),
+                     content.bullets, font_size=20)
+
+
+def _build_stats_grid(slide, content, bg_color):
+    _set_slide_bg(slide, bg_color)
+    _add_textbox(slide, Inches(0.8), Inches(0.6), Inches(11.5), Inches(1),
+                 content.heading, font_size=36, bold=True,
+                 alignment=PP_ALIGN.CENTER)
+    stats = content.stats or []
+    count = len(stats)
+    if count == 0:
+        return
+    card_w = min(Inches(3), (SLIDE_W - Inches(2)) // count)
+    total_w = card_w * count
+    start_x = (SLIDE_W - total_w) // 2
+    for i, stat in enumerate(stats):
+        x = start_x + card_w * i + Inches(0.2)
+        _add_textbox(slide, x, Inches(3), card_w - Inches(0.4), Inches(1.2),
+                     stat.value, font_size=44, bold=True,
+                     alignment=PP_ALIGN.CENTER)
+        _add_textbox(slide, x, Inches(4.3), card_w - Inches(0.4), Inches(0.8),
+                     stat.label, font_size=16, color=LIGHT,
+                     alignment=PP_ALIGN.CENTER)
+
+
+def _build_quote(slide, content, bg_color):
+    _set_slide_bg(slide, bg_color)
+    quote = content.quote_text or content.heading
+    _add_textbox(slide, Inches(1.5), Inches(2), Inches(10.3), Inches(2.5),
+                 f'"{quote}"', font_size=32, bold=False,
+                 alignment=PP_ALIGN.CENTER)
+    if content.quote_author:
+        _add_textbox(slide, Inches(1.5), Inches(5), Inches(10.3), Inches(0.6),
+                     f"— {content.quote_author}", font_size=18, color=LIGHT,
+                     alignment=PP_ALIGN.CENTER)
+
+
+def _build_closing(slide, content, bg_color):
+    _set_slide_bg(slide, bg_color)
+    _add_textbox(slide, Inches(1), Inches(2.5), Inches(11.3), Inches(1.5),
+                 content.heading, font_size=52, bold=True,
+                 alignment=PP_ALIGN.CENTER)
+    if content.subheading:
+        _add_textbox(slide, Inches(2), Inches(4.5), Inches(9.3), Inches(0.8),
+                     content.subheading, font_size=20, color=LIGHT,
+                     alignment=PP_ALIGN.CENTER)
+
+
+BUILDERS = {
+    "hero_center":     _build_hero_center,
+    "hero_split":      _build_hero_split,
+    "content_bullets": _build_content_bullets,
+    "two_column":      _build_content_bullets,
+    "three_column":    _build_content_bullets,
+    "image_full":      _build_hero_center,
+    "quote":           _build_quote,
+    "stats_grid":      _build_stats_grid,
+    "timeline":        _build_content_bullets,
+    "comparison":      _build_content_bullets,
+    "closing":         _build_closing,
+}
+
+
+def build_pptx(presentation: Presentation) -> bytes:
+    prs = PptxPresentation()
+    prs.slide_width = SLIDE_W
+    prs.slide_height = SLIDE_H
+
+    blank_layout = prs.slide_layouts[6]  # blank
+
+    for slide_data in presentation.slides:
+        slide = prs.slides.add_slide(blank_layout)
+        bg_color = _parse_gradient(slide_data.gradient or "")
+        builder = BUILDERS.get(slide_data.layout, _build_content_bullets)
+        builder(slide, slide_data.content, bg_color)
+
+        # Speaker notes
+        if slide_data.content.speaker_notes:
+            notes_slide = slide.notes_slide
+            notes_slide.notes_text_frame.text = slide_data.content.speaker_notes
+
+    buf = io.BytesIO()
+    prs.save(buf)
+    buf.seek(0)
+    return buf.getvalue()
+10 · FastAPI Main
+Python
+
+# backend/app/main.py
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
+import io
+
+from app.config import settings
+from app.schemas import GenerateRequest, Presentation
+from app.services.ai_engine import generate_presentation
+from app.services.image_service import search_image
+from app.services.export_engine import build_pptx
+
+app = FastAPI(title="DeckForge API", version="1.0.0")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.CORS_ORIGINS,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.get("/health")
+async def health():
+    return {"status": "ok", "service": "deckforge-api"}
+
+
+@app.post("/api/generate", response_model=Presentation)
+async def generate(req: GenerateRequest):
+    try:
+        deck = await generate_presentation(
+            topic=req.topic,
+            num_slides=req.num_slides,
+            audience=req.audience,
+            style=req.style,
+        )
+        # Enrich with images
+        for slide in deck.slides:
+            if slide.content.image_query and not slide.content.image_url:
+                url = await search_image(slide.content.image_query)
+                if url:
+                    slide.content.image_url = url
+        return deck
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/export/pptx")
+async def export_pptx(presentation: Presentation):
+    try:
+        pptx_bytes = build_pptx(presentation)
+        return StreamingResponse(
+            io.BytesIO(pptx_bytes),
+            media_type="application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            headers={
+                "Content-Disposition": f'attachment; filename="{presentation.title}.pptx"'
+            },
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+11 · Frontend package.json
+JSON
+
+{
+  "name": "deckforge-ui",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "framer-motion": "^11.5.0",
+    "lucide-react": "^0.441.0"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^4.3.1",
+    "autoprefixer": "^10.4.20",
+    "postcss": "^8.4.45",
+    "tailwindcss": "^3.4.11",
+    "vite": "^5.4.5"
+  }
+}
+12 · Tailwind Config
+JavaScript
+
+// frontend/tailwind.config.js
+export default {
+  content: ["./index.html", "./src/**/*.{js,jsx}"],
+  theme: {
+    extend: {
+      fontFamily: {
+        sans: ['"Inter"', 'system-ui', 'sans-serif'],
+      },
+    },
+  },
+  plugins: [],
+};
+13 · Frontend index.css
+CSS
+
+/* frontend/src/index.css */
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&display=swap');
+
+html, body, #root {
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+}
+
+body {
+  font-family: 'Inter', system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.slide-shadow {
+  box-shadow:
+    0 0 0 1px rgba(255,255,255,.06),
+    0 20px 60px -10px rgba(0,0,0,.5),
+    0 0 120px -30px rgba(99,102,241,.15);
+}
+
+@keyframes shimmer {
+  0% { background-position: -200% 0; }
+  100% { background-position: 200% 0; }
+}
+.shimmer {
+  background: linear-gradient(90deg, transparent 25%, rgba(255,255,255,.08) 50%, transparent 75%);
+  background-size: 200% 100%;
+  animation: shimmer 2s infinite;
+}
+
+::-webkit-scrollbar { width: 6px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: rgba(255,255,255,.15); border-radius: 3px; }
+14 · Frontend main.jsx
+React
+
+// frontend/src/main.jsx
+import React from 'react';
+import ReactDOM from 'react-dom/client';
+import App from './App';
+import './index.css';
+
+ReactDOM.createRoot(document.getElementById('root')).render(
+  <React.StrictMode>
+    <App />
+  </React.StrictMode>
+);
+15 · The Complete Frontend Application
+React
+
+// frontend/src/App.jsx
+import React, { useState, useEffect, useCallback, useRef } from "react";
+import { motion, AnimatePresence } from "framer-motion";
+import {
+  Sparkles, Download, ChevronLeft, ChevronRight, Play, X,
+  Plus, Trash2, Maximize2, Minimize2, Palette, Type, Layout,
+  Quote, BarChart3, Clock, Columns, GitCompare, Image as ImageIcon,
+  Layers, Zap, Target, Brain, Eye, Cpu, Activity, Network,
+  ArrowRight, GripVertical, FileText, Monitor, Moon, Sun,
+  Loader2, AlertCircle, CheckCircle2, Settings, StickyNote
+} from "lucide-react";
+
+// ════════════════════════════════════════════════════════
+//  1.  THEME SYSTEM
+// ════════════════════════════════════════════════════════
+const THEMES = {
+  midnight: {
+    name: "Midnight",
+    editorBg: "bg-[#0a0a0f]",
+    sidebarBg: "bg-[#111118]/90",
+    toolbarBg: "bg-[#111118]/80",
+    canvasBg: "bg-[#0d0d14]",
+    thumbnailBg: "bg-[#18182a]",
+    thumbnailActive: "ring-indigo-500",
+    accent: "indigo",
+    accentColor: "#6366f1",
+  },
+  obsidian: {
+    name: "Obsidian",
+    editorBg: "bg-[#0c0c0c]",
+    sidebarBg: "bg-[#161616]/90",
+    toolbarBg: "bg-[#161616]/80",
+    canvasBg: "bg-[#0e0e0e]",
+    thumbnailBg: "bg-[#1c1c1c]",
+    thumbnailActive: "ring-rose-500",
+    accent: "rose",
+    accentColor: "#e11d48",
+  },
+  arctic: {
+    name: "Arctic",
+    editorBg: "bg-[#f0f4f8]",
+    sidebarBg: "bg-white/80",
+    toolbarBg: "bg-white/80",
+    canvasBg: "bg-[#e8ecf0]",
+    thumbnailBg: "bg-white",
+    thumbnailActive: "ring-blue-500",
+    accent: "blue",
+    accentColor: "#2563eb",
+  },
+};
+
+// ════════════════════════════════════════════════════════
+//  2.  DEFAULT PRESENTATION (shows before AI generation)
+// ════════════════════════════════════════════════════════
+const DEFAULT_PRESENTATION = {
+  title: "Welcome to DeckForge",
+  theme: "midnight",
+  slides: [
+    {
+      layout: "hero_center",
+      gradient: "from-indigo-600 to-purple-700",
+      content: {
+        heading: "DeckForge",
+        subheading: "AI-Powered Presentations That Inspire",
+        image_query: "abstract neural network dark",
+        speaker_notes: "Welcome your audience. Introduce the power of AI-driven presentations.",
+      },
+    },
+    {
+      layout: "hero_split",
+      gradient: "from-blue-600 to-cyan-600",
+      content: {
+        heading: "Create in Seconds",
+        subheading: "Type a topic. Get a stunning deck.",
+        bullets: [
+          "AI generates content & layouts",
+          "11 professional slide templates",
+          "Export to PowerPoint instantly",
+        ],
+        image_query: "modern presentation design",
+        speaker_notes: "Explain how simple it is — one prompt creates a full presentation.",
+      },
+    },
+    {
+      layout: "three_column",
+      gradient: "from-violet-600 to-fuchsia-700",
+      content: {
+        heading: "How It Works",
+        columns: [
+          { title: "Describe", body: "Enter your topic and audience", icon: "type" },
+          { title: "Generate", body: "AI crafts perfect slides", icon: "zap" },
+          { title: "Present", body: "Export or present live", icon: "play" },
+        ],
+        image_query: "workflow steps minimal",
+        speaker_notes: "Walk through the three-step process.",
+      },
+    },
+    {
+      layout: "stats_grid",
+      gradient: "from-emerald-600 to-teal-700",
+      content: {
+        heading: "Built for Impact",
+        stats: [
+          { value: "11+", label: "Layout Types" },
+          { value: "< 30s", label: "Generation Time" },
+          { value: "∞", label: "Possibilities" },
+          { value: "1-Click", label: "PPTX Export" },
+        ],
+        image_query: "data visualization dashboard",
+        speaker_notes: "Highlight the platform's capabilities with concrete numbers.",
+      },
+    },
+    {
+      layout: "closing",
+      gradient: "from-indigo-800 to-purple-900",
+      content: {
+        heading: "Ready to Begin?",
+        subheading: "Click the ✨ button above to generate your first AI deck",
+        image_query: "rocket launch inspiration",
+        speaker_notes: "Encourage the audience to try DeckForge right now.",
+      },
+    },
+  ],
+};
+
+// ════════════════════════════════════════════════════════
+//  3.  ICON MAP
+// ════════════════════════════════════════════════════════
+const ICON_MAP = {
+  zap: Zap, target: Target, brain: Brain, eye: Eye,
+  cpu: Cpu, activity: Activity, network: Network,
+  layers: Layers, sparkles: Sparkles, play: Play,
+  type: Type, layout: Layout, download: Download,
+  clock: Clock, chart: BarChart3, image: ImageIcon,
+};
+
+const getIcon = (name, size = 24) => {
+  const Icon = ICON_MAP[name?.toLowerCase()] || Zap;
+  return <Icon size={size} />;
+};
+
+// ════════════════════════════════════════════════════════
+//  4.  SLIDE LAYOUT COMPONENTS
+// ════════════════════════════════════════════════════════
+
+// ── 4a. Hero Center ─────────────────────────────────────
+function HeroCenterLayout({ content, gradient }) {
+  return (
+    <div className={`w-full h-full bg-gradient-to-br ${gradient} flex flex-col items-center justify-center p-[8%] text-center relative overflow-hidden`}>
+      <div className="absolute inset-0 opacity-10">
+        {[...Array(20)].map((_, i) => (
+          <div key={i} className="absolute rounded-full bg-white/20" style={{
+            width: `${Math.random() * 100 + 20}px`,
+            height: `${Math.random() * 100 + 20}px`,
+            left: `${Math.random() * 100}%`,
+            top: `${Math.random() * 100}%`,
+            filter: 'blur(40px)',
+          }} />
+        ))}
+      </div>
+      <motion.h1
+        initial={{ opacity: 0, y: 30 }} animate={{ opacity: 1, y: 0 }}
+        transition={{ delay: 0.1, duration: 0.6 }}
+        className="text-[5vw] md:text-[3.5vw] font-black text-white leading-[1.1] tracking-tight relative z-10 drop-shadow-lg"
+      >
+        {content.heading}
+      </motion.h1>
+      {content.subheading && (
+        <motion.p
+          initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }}
+          transition={{ delay: 0.3, duration: 0.6 }}
+          className="text-[2vw] md:text-[1.4vw] text-white/80 mt-[2%] max-w-[70%] leading-relaxed relative z-10 font-light"
+        >
+          {content.subheading}
+        </motion.p>
+      )}
+    </div>
+  );
+}
+
+// ── 4b. Hero Split ──────────────────────────────────────
+function HeroSplitLayout({ content, gradient }) {
+  return (
+    <div className="w-full h-full flex">
+      <div className="w-[42%] h-full bg-white flex flex-col justify-center p-[5%] relative">
+        <motion.div initial={{ opacity: 0, x: -30 }} animate={{ opacity: 1, x: 0 }} transition={{ delay: 0.1 }}>
+          <h1 className="text-[3vw] md:text-[2.2vw] font-extrabold text-gray-900 leading-[1.15] tracking-tight">
+            {content.heading}
+          </h1>
+          {content.subheading && (
+            <p className="text-[1.3vw] md:text-[1vw] text-gray-500 mt-[4%] leading-relaxed font-medium">
+              {content.subheading}
+            </p>
+          )}
+          {content.bullets && (
+            <div className="mt-[6%] space-y-[6%]">
+              {content.bullets.map((b, i) => (
+                <motion.div key={i} initial={{ opacity: 0, x: -20 }} animate={{ opacity: 1, x: 0 }}
+                  transition={{ delay: 0.3 + i * 0.1 }} className="flex items-start gap-[3%]">
+                  <div className="w-[8%] aspect-square rounded-md bg-gray-100 flex items-center justify-center flex-shrink-0 mt-[1%]">
+                    <div className="w-[40%] aspect-square rounded-full bg-indigo-500" />
+                  </div>
+                  <p className="text-[1.1vw] md:text-[0.85vw] text-gray-700 font-medium leading-snug">{b}</p>
+                </motion.div>
+              ))}
+            </div>
+          )}
+        </motion.div>
+      </div>
+      <div className={`w-[58%] h-full bg-gradient-to-br ${gradient} relative overflow-hidden flex items-center justify-center`}>
+        {content.image_url ? (
+          <img src={content.image_url} alt="" className="absolute inset-0 w-full h-full object-cover opacity-40" />
+        ) : (
+          <NeuralMeshSVG />
+        )}
+        <div className="absolute inset-0 bg-gradient-to-l from-transparent via-transparent to-black/10" />
+      </div>
+    </div>
+  );
+}
+
+// ── 4c. Content Bullets ─────────────────────────────────
+function ContentBulletsLayout({ content, gradient }) {
+  return (
+    <div className={`w-full h-full bg-gradient-to-br ${gradient} flex relative overflow-hidden`}>
+      <div className="absolute inset-0 opacity-5">
+        <div className="absolute inset-0" style={{
+          backgroundImage: 'radial-gradient(circle at 1px 1px, white 1px, transparent 0)',
+          backgroundSize: '30px 30px'
+        }} />
+      </div>
+      <div className="w-full h-full flex flex-col justify-center p-[6%] relative z-10">
+        <motion.h1 initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }}
+          className="text-[3vw] md:text-[2.2vw] font-extrabold text-white leading-tight tracking-tight mb-[2%]">
+          {content.heading}
+        </motion.h1>
+        {content.subheading && (
+          <p className="text-[1.3vw] md:text-[1vw] text-white/70 mb-[4%] font-medium">{content.subheading}</p>
+        )}
+        {content.bullets && (
+          <div className="space-y-[3%] max-w-[70%]">
+            {content.bullets.map((b, i) => (
+              <motion.div key={i} initial={{ opacity: 0, x: -20 }} animate={{ opacity: 1, x: 0 }}
+                transition={{ delay: 0.2 + i * 0.08 }}
+                className="flex items-center gap-[2%] bg-white/10 backdrop-blur-sm rounded-xl p-[2%] border border-white/10">
+                <div className="w-[5%] aspect-square rounded-lg bg-white/20 flex items-center justify-center flex-shrink-0">
+                  <ArrowRight size={14} className="text-white" />
+                </div>
+                <p className="text-[1.2vw] md:text-[0.9vw] text-white font-medium">{b}</p>
+              </motion.div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ── 4d. Two Column ──────────────────────────────────────
+function TwoColumnLayout({ content, gradient }) {
+  const cols = content.columns || [
+    { title: "Column 1", body: "Content here", icon: "zap" },
+    { title: "Column 2", body: "Content here", icon: "target" },
+  ];
+  return (
+    <div className={`w-full h-full bg-gradient-to-br ${gradient} flex flex-col p-[6%] relative overflow-hidden`}>
+      <motion.h1 initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }}
+        className="text-[2.8vw] md:text-[2vw] font-extrabold text-white mb-[5%] tracking-tight">
+        {content.heading}
+      </motion.h1>
+      <div className="flex-1 grid grid-cols-2 gap-[4%]">
+        {cols.slice(0, 2).map((col, i) => (
+          <motion.div key={i} initial={{ opacity: 0, y: 30 }} animate={{ opacity: 1, y: 0 }}
+            transition={{ delay: 0.2 + i * 0.15 }}
+            className="bg-white/10 backdrop-blur-sm rounded-2xl p-[8%] border border-white/15 flex flex-col">
+            <div className="w-[20%] aspect-square rounded-xl bg-white/20 flex items-center justify-center mb-[6%] text-white">
+              {getIcon(col.icon, 28)}
+            </div>
+            <h3 className="text-[1.6vw] md:text-[1.2vw] font-bold text-white mb-[3%]">{col.title}</h3>
+            <p className="text-[1.1vw] md:text-[0.85vw] text-white/70 leading-relaxed">{col.body}</p>
+          </motion.div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+// ── 4e. Three Column ────────────────────────────────────
+function ThreeColumnLayout({ content, gradient }) {
+  const cols = content.columns || [];
+  return (
+    <div className={`w-full h-full bg-gradient-to-br ${gradient} flex flex-col p-[6%] relative overflow-hidden`}>
+      <motion.h1 initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }}
+        className="text-[2.8vw] md:text-[2vw] font-extrabold text-white mb-[5%] tracking-tight text-center">
+        {content.heading}
+      </motion.h1>
+      <div className="flex-1 grid grid-cols-3 gap-[3%]">
+        {cols.slice(0, 3).map((col, i) => (
+          <motion.div key={i} initial={{ opacity: 0, y: 30 }} animate={{ opacity: 1, y: 0 }}
+            transition={{ delay: 0.2 + i * 0.12 }}
+            className="bg-white/10 backdrop-blur-sm rounded-2xl p-[8%] border border-white/15 flex flex-col items-center text-center">
+            <div className="w-[28%] aspect-square rounded-2xl bg-white/20 flex items-center justify-center mb-[8%] text-white">
+              {getIcon(col.icon, 30)}
+            </div>
+            <h3 className="text-[1.4vw] md:text-[1.05vw] font-bold text-white mb-[4%]">{col.title}</h3>
+            <p className="text-[1vw] md:text-[0.78vw] text-white/70 leading-relaxed">{col.body}</p>
+          </motion.div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+// ── 4f. Image Full ──────────────────────────────────────
+function ImageFullLayout({ content, gradient }) {
+  return (
+    <div className={`w-full h-full bg-gradient-to-br ${gradient} relative overflow-hidden flex items-end`}>
+      {content.image_url && (
+        <img src={content.image_url} alt="" className="absolute inset-0 w-full h-full object-cover" />
+      )}
+      <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/30 to-transparent" />
+      <div className="relative z-10 p-[6%] w-full">
+        <motion.h1 initial={{ opacity: 0, y: 30 }} animate={{ opacity: 1, y: 0 }}
+          className="text-[3.5vw] md:text-[2.5vw] font-extrabold text-white leading-tight tracking-tight drop-shadow-xl">
+          {content.heading}
+        </motion.h1>
+        {content.subheading && (
+          <motion.p initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.2 }}
+            className="text-[1.4vw] md:text-[1.05vw] text-white/80 mt-[1.5%] max-w-[60%] font-medium">
+            {content.subheading}
+          </motion.p>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ── 4g. Quote ───────────────────────────────────────────
+function QuoteLayout({ content, gradient }) {
+  return (
+    <div className={`w-full h-full bg-gradient-to-br ${gradient} flex flex-col items-center justify-center p-[8%] text-center relative overflow-hidden`}>
+      <div className="absolute top-[8%] left-[8%] text-white/10 text-[12vw] font-serif leading-none">"</div>
+      <motion.blockquote initial={{ opacity: 0, scale: 0.95 }} animate={{ opacity: 1, scale: 1 }}
+        className="text-[2.4vw] md:text-[1.7vw] text-white font-medium leading-relaxed max-w-[75%] relative z-10 italic">
+        "{content.quote_text || content.heading}"
+      </motion.blockquote>
+      {content.quote_author && (
+        <motion.p initial={{ opacity: 0 }} animate={{ opacity: 1 }} transition={{ delay: 0.3 }}
+          className="text-[1.2vw] md:text-[0.9vw] text-white/60 mt-[3%] font-semibold tracking-wide uppercase">
+          — {content.quote_author}
+        </motion.p>
+      )}
+    </div>
+  );
+}
+
+// ── 4h. Stats Grid ──────────────────────────────────────
+function StatsGridLayout({ content, gradient }) {
+  const stats = content.stats || [];
+  return (
+    <div className={`w-full h-full bg-gradient-to-br ${gradient} flex flex-col p-[6%] relative overflow-hidden`}>
+      <motion.h1 initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }}
+        className="text-[2.8vw] md:text-[2vw] font-extrabold text-white mb-[5%] tracking-tight text-center">
+        {content.heading}
+      </motion.h1>
+      <div className={`flex-1 grid gap-[3%] ${stats.length <= 3 ? 'grid-cols-3' : 'grid-cols-4'}`}>
+        {stats.map((stat, i) => (
+          <motion.div key={i} initial={{ opacity: 0, y: 30, scale: 0.9 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }} transition={{ delay: 0.15 + i * 0.1 }}
+            className="bg-white/10 backdrop-blur-sm rounded-2xl border border-white/15 flex flex-col items-center justify-center p-[5%]">
+            <span className="text-[3.5vw] md:text-[2.5vw] font-black text-white tracking-tight">
+              {stat.value}
+            </span>
+            <span className="text-[1vw] md:text-[0.78vw] text-white/60 mt-[4%] uppercase tracking-widest font-semibold">
+              {stat.label}
+            </span>
+          </motion.div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+// ── 4i. Timeline ────────────────────────────────────────
+function TimelineLayout({ content, gradient }) {
+  const items = content.timeline_items || [];
+  return (
+    <div className={`w-full h-full bg-gradient-to-br ${gradient} flex flex-col p-[6%] relative overflow-hidden`}>
+      <motion.h1 initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }}
+        className="text-[2.8vw] md:text-[2vw] font-extrabold text-white mb-[5%] tracking-tight">
+        {content.heading}
+      </motion.h1>
+      <div className="flex-1 flex items-center">
+        <div className="w-full relative">
+          <div className="absolute top-1/2 left-0 right-0 h-[2px] bg-white/20 -translate-y-1/2" />
+          <div className="flex justify-between relative z-10">
+            {items.map((item, i) => (
+              <motion.div key={i} initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }}
+                transition={{ delay: 0.2 + i * 0.12 }} className="flex flex-col items-center max-w-[18%]">
+                <div className="w-[1.2vw] h-[1.2vw] rounded-full bg-white shadow-lg shadow-white/30 mb-[20%]" />
+                <div className="bg-white/10 backdrop-blur-sm rounded-xl p-[15%] border border-white/15 text-center">
+                  <span className="text-[1.2vw] md:text-[0.9vw] font-bold text-white block">{item.year}</span>
+                  <span className="text-[0.9vw] md:text-[0.7vw] text-white/70 mt-[5%] block leading-snug">{item.event}</span>
+                </div>
+              </motion.div>
+            ))}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ── 4j. Comparison ──────────────────────────────────────
+function ComparisonLayout({ content, gradient }) {
+  const comp = content.comparison || { left: { title: "Option A", bullets: [] }, right: { title: "Option B", bullets: [] } };
+  return (
+    <div className={`w-full h-full bg-gradient-to-br ${gradient} flex flex-col p-[6%] relative overflow-hidden`}>
+      <motion.h1 initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }}
+        className="text-[2.8vw] md:text-[2vw] font-extrabold text-white mb-[4%] tracking-tight text-center">
+        {content.heading}
+      </motion.h1>
+      <div className="flex-1 grid grid-cols-2 gap-[3%]">
+        {[comp.left, comp.right].map((side, i) => (
+          <motion.div key={i} initial={{ opacity: 0, x: i === 0 ? -30 : 30 }}
+            animate={{ opacity: 1, x: 0 }} transition={{ delay: 0.2 + i * 0.15 }}
+            className={`rounded-2xl p-[6%] border flex flex-col ${
+              i === 0
+                ? 'bg-white/5 border-white/10'
+                : 'bg-white/15 border-white/20'
+            }`}>
+            <h3 className="text-[1.6vw] md:text-[1.2vw] font-bold text-white mb-[5%] text-center">
+              {side.title}
+            </h3>
+            <div className="space-y-[4%]">
+              {(side.bullets || []).map((b, j) => (
+                <div key={j} className="flex items-start gap-[3%]">
+                  <div className={`w-[6%] aspect-square rounded-full mt-[2%] flex-shrink-0 ${
+                    i === 0 ? 'bg-white/30' : 'bg-white/50'
+                  }`} />
+                  <p className="text-[1vw] md:text-[0.78vw] text-white/80 leading-relaxed">{b}</p>
+                </div>
+              ))}
+            </div>
+          </motion.div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+// ── 4k. Closing ─────────────────────────────────────────
+function ClosingLayout({ content, gradient }) {
+  return (
+    <div className={`w-full h-full bg-gradient-to-br ${gradient} flex flex-col items-center justify-center p-[8%] text-center relative overflow-hidden`}>
+      <div className="absolute inset-0">
+        {[...Array(6)].map((_, i) => (
+          <motion.div key={i} className="absolute rounded-full"
+            animate={{ scale: [1, 1.2, 1], opacity: [0.05, 0.1, 0.05] }}
+            transition={{ duration: 4, delay: i * 0.5, repeat: Infinity }}
+            style={{
+              width: `${20 + i * 15}%`, height: `${20 + i * 15}%`,
+              left: `${50 - (10 + i * 7.5)}%`, top: `${50 - (10 + i * 7.5)}%`,
+              border: '1px solid rgba(255,255,255,0.1)',
+            }} />
+        ))}
+      </div>
+      <motion.h1 initial={{ opacity: 0, scale: 0.9 }} animate={{ opacity: 1, scale: 1 }}
+        className="text-[4.5vw] md:text-[3.2vw] font-black text-white leading-[1.1] tracking-tight relative z-10">
+        {content.heading}
+      </motion.h1>
+      {content.subheading && (
+        <motion.p initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.3 }}
+          className="text-[1.6vw] md:text-[1.15vw] text-white/70 mt-[3%] max-w-[60%] relative z-10 font-light">
+          {content.subheading}
+        </motion.p>
+      )}
+    </div>
+  );
+}
+
+// ── Helper SVG ──────────────────────────────────────────
+function NeuralMeshSVG() {
+  return (
+    <svg viewBox="0 0 400 300" className="w-[70%] h-[70%] opacity-30">
+      {[...Array(6)].map((_, i) =>
+        [...Array(5)].map((__, j) => (
+          <g key={`${i}-${j}`}>
+            <circle cx={40 + i * 65} cy={30 + j * 60} r="5" fill="white" opacity="0.8" />
+            {i < 5 && <line x1={45 + i * 65} y1={30 + j * 60} x2={100 + i * 65} y2={30 + j * 60} stroke="white" strokeWidth="0.5" opacity="0.3" />}
+            {j < 4 && <line x1={40 + i * 65} y1={35 + j * 60} x2={40 + i * 65} y2={85 + j * 60} stroke="white" strokeWidth="0.5" opacity="0.3" />}
+          </g>
+        ))
+      )}
+    </svg>
+  );
+}
+
+// ════════════════════════════════════════════════════════
+//  5.  LAYOUT DISPATCHER
+// ════════════════════════════════════════════════════════
+const LAYOUT_MAP = {
+  hero_center: HeroCenterLayout,
+  hero_split: HeroSplitLayout,
+  content_bullets: ContentBulletsLayout,
+  two_column: TwoColumnLayout,
+  three_column: ThreeColumnLayout,
+  image_full: ImageFullLayout,
+  quote: QuoteLayout,
+  stats_grid: StatsGridLayout,
+  timeline: TimelineLayout,
+  comparison: ComparisonLayout,
+  closing: ClosingLayout,
+};
+
+function SlideRenderer({ slide }) {
+  const LayoutComponent = LAYOUT_MAP[slide.layout] || ContentBulletsLayout;
+  return <LayoutComponent content={slide.content} gradient={slide.gradient} />;
+}
+
+// ════════════════════════════════════════════════════════
+//  6.  API SERVICE
+// ════════════════════════════════════════════════════════
+const API_BASE = "http://localhost:8000";
+
+async function apiGenerate(topic, numSlides, audience, style) {
+  const res = await fetch(`${API_BASE}/api/generate`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ topic, num_slides: numSlides, audience, style }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: "Unknown error" }));
+    throw new Error(err.detail || "Generation failed");
+  }
+  return res.json();
+}
+
+async function apiExportPptx(presentation) {
+  const res = await fetch(`${API_BASE}/api/export/pptx`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(presentation),
+  });
+  if (!res.ok) throw new Error("Export failed");
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `${presentation.title || "presentation"}.pptx`;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+// ════════════════════════════════════════════════════════
+//  7.  AI GENERATION MODAL
+// ════════════════════════════════════════════════════════
+function AIModal({ isOpen, onClose, onGenerate, isGenerating }) {
+  const [topic, setTopic] = useState("");
+  const [numSlides, setNumSlides] = useState(10);
+  const [audience, setAudience] = useState("general");
+  const [style, setStyle] = useState("modern");
+
+  if (!isOpen) return null;
+
+  const handleGenerate = () => {
+    if (!topic.trim()) return;
+    onGenerate(topic, numSlides, audience, style);
+  };
+
+  return (
+    <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4"
+      onClick={(e) => e.target === e.currentTarget && !isGenerating && onClose()}>
+      <motion.div initial={{ scale: 0.9, y: 20 }} animate={{ scale: 1, y: 0 }}
+        className="bg-[#1a1a2e] rounded-2xl border border-white/10 p-8 max-w-lg w-full shadow-2xl">
+        <div className="flex items-center justify-between mb-6">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-xl bg-indigo-600 flex items-center justify-center">
+              <Sparkles size={20} className="text-white" />
+            </div>
+            <div>
+              <h2 className="text-white font-bold text-lg">AI Deck Generator</h2>
+              <p className="text-white/50 text-sm">Describe your presentation topic</p>
+            </div>
+          </div>
+          {!isGenerating && (
+            <button onClick={onClose} className="text-white/40 hover:text-white transition-colors">
+              <X size={20} />
+            </button>
+          )}
+        </div>
+
+        <div className="space-y-4">
+          <div>
+            <label className="text-white/70 text-sm font-medium block mb-2">Topic *</label>
+            <textarea value={topic} onChange={(e) => setTopic(e.target.value)}
+              placeholder="e.g. The Future of Quantum Computing for tech executives..."
+              className="w-full h-24 bg-white/5 border border-white/10 rounded-xl px-4 py-3 text-white placeholder-white/30 focus:outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 resize-none text-sm"
+              disabled={isGenerating} />
+          </div>
+
+          <div className="grid grid-cols-3 gap-3">
+            <div>
+              <label className="text-white/70 text-sm font-medium block mb-2">Slides</label>
+              <select value={numSlides} onChange={(e) => setNumSlides(Number(e.target.value))}
+                className="w-full bg-white/5 border border-white/10 rounded-xl px-3 py-2.5 text-white text-sm focus:outline-none focus:border-indigo-500"
+                disabled={isGenerating}>
+                {[5, 8, 10, 12, 15].map(n => <option key={n} value={n}>{n} slides</option>)}
+              </select>
+            </div>
+            <div>
+              <label className="text-white/70 text-sm font-medium block mb-2">Audience</label>
+              <select value={audience} onChange={(e) => setAudience(e.target.value)}
+                className="w-full bg-white/5 border border-white/10 rounded-xl px-3 py-2.5 text-white text-sm focus:outline-none focus:border-indigo-500"
+                disabled={isGenerating}>
+                {["general", "executives", "technical", "students", "investors"].map(a =>
+                  <option key={a} value={a}>{a.charAt(0).toUpperCase() + a.slice(1)}</option>
+                )}
+              </select>
+            </div>
+            <div>
+              <label className="text-white/70 text-sm font-medium block mb-2">Style</label>
+              <select value={style} onChange={(e) => setStyle(e.target.value)}
+                className="w-full bg-white/5 border border-white/10 rounded-xl px-3 py-2.5 text-white text-sm focus:outline-none focus:border-indigo-500"
+                disabled={isGenerating}>
+                {["modern", "minimal", "bold", "corporate", "creative"].map(s =>
+                  <option key={s} value={s}>{s.charAt(0).toUpperCase() + s.slice(1)}</option>
+                )}
+              </select>
+            </div>
+          </div>
+
+          <button onClick={handleGenerate} disabled={!topic.trim() || isGenerating}
+            className="w-full py-3 bg-indigo-600 hover:bg-indigo-500 disabled:bg-indigo-600/40 disabled:cursor-not-allowed text-white font-semibold rounded-xl transition-all flex items-center justify-center gap-2 text-sm">
+            {isGenerating ? (
+              <>
+                <Loader2 size={18} className="animate-spin" />
+                Generating your deck...
+              </>
+            ) : (
+              <>
+                <Sparkles size={18} />
+                Generate Presentation
+              </>
+            )}
+          </button>
+        </div>
+
+        {isGenerating && (
+          <div className="mt-4">
+            <div className="h-1.5 bg-white/5 rounded-full overflow-hidden">
+              <motion.div className="h-full bg-indigo-500 rounded-full"
+                initial={{ width: "0%" }}
+                animate={{ width: "90%" }}
+                transition={{ duration: 25, ease: "easeOut" }} />
+            </div>
+            <p className="text-white/40 text-xs mt-2 text-center">AI is crafting your slides — this takes 15-30 seconds</p>
+          </div>
+        )}
+      </motion.div>
+    </motion.div>
+  );
+}
+
+// ════════════════════════════════════════════════════════
+//  8.  PRESENTATION MODE (FULLSCREEN)
+// ════════════════════════════════════════════════════════
+function PresentationMode({ slides, startIndex, onExit }) {
+  const [idx, setIdx] = useState(startIndex);
+
+  useEffect(() => {
+    const handleKey = (e) => {
+      if (e.key === "Escape") onExit();
+      if (e.key === "ArrowRight" || e.key === " ") setIdx(i => Math.min(i + 1, slides.length - 1));
+      if (e.key === "ArrowLeft") setIdx(i => Math.max(i - 1, 0));
+    };
+    window.addEventListener("keydown", handleKey);
+    return () => window.removeEventListener("keydown", handleKey);
+  }, [slides.length, onExit]);
+
+  return (
+    <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
+      className="fixed inset-0 z-[100] bg-black flex items-center justify-center cursor-none"
+      onClick={() => setIdx(i => Math.min(i + 1, slides.length - 1))}>
+      <div className="w-full h-full max-h-screen aspect-video">
+        <AnimatePresence mode="wait">
+          <motion.div key={idx} initial={{ opacity: 0, x: 60 }} animate={{ opacity: 1, x: 0 }}
+            exit={{ opacity: 0, x: -60 }} transition={{ duration: 0.3 }} className="w-full h-full">
+            <SlideRenderer slide={slides[idx]} />
+          </motion.div>
+        </AnimatePresence>
+      </div>
+      <div className="fixed bottom-4 left-1/2 -translate-x-1/2 bg-black/60 backdrop-blur-md rounded-full px-4 py-2 flex items-center gap-4 opacity-0 hover:opacity-100 transition-opacity cursor-default">
+        <span className="text-white/60 text-sm font-mono">{idx + 1} / {slides.length}</span>
+        <button onClick={(e) => { e.stopPropagation(); onExit(); }}
+          className="text-white/60 hover:text-white transition-colors">
+          <X size={16} />
+        </button>
+      </div>
+    </motion.div>
+  );
+}
+
+// ════════════════════════════════════════════════════════
+//  9.  MAIN APPLICATION
+// ════════════════════════════════════════════════════════
+export default function App() {
+  // ── State ───────────────────────────────────────────
+  const [presentation, setPresentation] = useState(DEFAULT_PRESENTATION);
+  const [currentSlide, setCurrentSlide] = useState(0);
+  const [editorTheme, setEditorTheme] = useState("midnight");
+  const [showAIModal, setShowAIModal] = useState(false);
+  const [isGenerating, setIsGenerating] = useState(false);
+  const [isPresentMode, setIsPresentMode] = useState(false);
+  const [showNotes, setShowNotes] = useState(false);
+  const [toast, setToast] = useState(null);
+  const [direction, setDirection] = useState(0);
+
+  const theme = THEMES[editorTheme];
+  const slides = presentation.slides;
+  const slide = slides[currentSlide] || slides[0];
+  const isDark = editorTheme !== "arctic";
+
+  // ── Toast Helper ────────────────────────────────────
+  const showToast = useCallback((message, type = "success") => {
+    setToast({ message, type });
+    setTimeout(() => setToast(null), 3500);
+  }, []);
+
+  // ── Keyboard Navigation ─────────────────────────────
+  useEffect(() => {
+    const handleKey = (e) => {
+      if (showAIModal || isPresentMode) return;
+      if (e.key === "ArrowRight" || e.key === "ArrowDown") {
+        e.preventDefault();
+        setDirection(1);
+        setCurrentSlide(i => Math.min(i + 1, slides.length - 1));
+      }
+      if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
+        e.preventDefault();
+        setDirection(-1);
+        setCurrentSlide(i => Math.max(i - 1, 0));
+      }
+    };
+    window.addEventListener("keydown", handleKey);
+    return () => window.removeEventListener("keydown", handleKey);
+  }, [slides.length, showAIModal, isPresentMode]);
+
+  // ── AI Generate Handler ─────────────────────────────
+  const handleGenerate = async (topic, numSlides, audience, style) => {
+    setIsGenerating(true);
+    try {
+      const data = await apiGenerate(topic, numSlides, audience, style);
+      setPresentation(data);
+      setCurrentSlide(0);
+      setShowAIModal(false);
+      showToast(`Generated ${data.slides.length} slides for "${data.title}"`);
+    } catch (err) {
+      showToast(err.message, "error");
+    } finally {
+      setIsGenerating(false);
+    }
+  };
+
+  // ── Export Handler ──────────────────────────────────
+  const handleExport = async () => {
+    try {
+      showToast("Exporting to PowerPoint...");
+      await apiExportPptx(presentation);
+      showToast("Download started!");
+    } catch {
+      showToast("Export failed — is the backend running?", "error");
+    }
+  };
+
+  // ── Delete Slide ────────────────────────────────────
+  const deleteSlide = (idx) => {
+    if (slides.length <= 1) return;
+    const next = [...slides];
+    next.splice(idx, 1);
+    setPresentation(p => ({ ...p, slides: next }));
+    if (currentSlide >= next.length) setCurrentSlide(next.length - 1);
+    showToast("Slide deleted");
+  };
+
+  // ── Navigation Helpers ──────────────────────────────
+  const goTo = (idx) => {
+    setDirection(idx > currentSlide ? 1 : -1);
+    setCurrentSlide(idx);
+  };
+
+  // ═══════════════════════════════════════════════════
+  //  RENDER
+  // ═══════════════════════════════════════════════════
+  return (
+    <div className={`h-screen flex flex-col ${theme.editorBg} transition-colors duration-300`}>
+      {/* ─── TOOLBAR ──────────────────────────────── */}
+      <header className={`h-14 flex-shrink-0 ${theme.toolbarBg} backdrop-blur-xl border-b ${isDark ? 'border-white/5' : 'border-black/10'} flex items-center justify-between px-4 z-30`}>
+        <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2">
+            <div className="w-7 h-7 rounded-lg bg-indigo-600 flex items-center justify-center">
+              <Layers size={14} className="text-white" />
+            </div>
+            <span className={`font-bold text-sm tracking-tight ${isDark ? 'text-white' : 'text-gray-900'}`}>
+              DeckForge
+            </span>
+          </div>
+          <div className={`h-5 w-px ${isDark ? 'bg-white/10' : 'bg-black/10'}`} />
+          <span className={`text-xs font-medium truncate max-w-[200px] ${isDark ? 'text-white/50' : 'text-gray-500'}`}>
+            {presentation.title}
+          </span>
+        </div>
+
+        <div className="flex items-center gap-2">
+          {/* Theme Cycler */}
+          <button onClick={() => {
+            const keys = Object.keys(THEMES);
+            const next = keys[(keys.indexOf(editorTheme) + 1) % keys.length];
+            setEditorTheme(next);
+          }} className={`p-2 rounded-lg transition-colors ${isDark ? 'hover:bg-white/5 text-white/50 hover:text-white' : 'hover:bg-black/5 text-gray-500 hover:text-gray-900'}`}
+            title="Switch editor theme">
+            <Palette size={16} />
+          </button>
+
+          {/* Notes Toggle */}
+          <button onClick={() => setShowNotes(!showNotes)}
+            className={`p-2 rounded-lg transition-colors ${showNotes ? 'bg-indigo-600/20 text-indigo-400' : isDark ? 'hover:bg-white/5 text-white/50 hover:text-white' : 'hover:bg-black/5 text-gray-500 hover:text-gray-900'}`}
+            title="Speaker notes">
+            <StickyNote size={16} />
+          </button>
+
+          <div className={`h-5 w-px ${isDark ? 'bg-white/10' : 'bg-black/10'}`} />
+
+          {/* AI Generate */}
+          <button onClick={() => setShowAIModal(true)}
+            className="flex items-center gap-1.5 px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold rounded-lg transition-colors">
+            <Sparkles size={14} />
+            <span className="hidden sm:inline">Generate</span>
+          </button>
+
+          {/* Export */}
+          <button onClick={handleExport}
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+              isDark ? 'bg-white/5 hover:bg-white/10 text-white/80' : 'bg-black/5 hover:bg-black/10 text-gray-700'
+            }`}>
+            <Download size={14} />
+            <span className="hidden sm:inline">Export</span>
+          </button>
+
+          {/* Present */}
+          <button onClick={() => setIsPresentMode(true)}
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+              isDark ? 'bg-white/5 hover:bg-white/10 text-white/80' : 'bg-black/5 hover:bg-black/10 text-gray-700'
+            }`}>
+            <Play size={14} />
+            <span className="hidden sm:inline">Present</span>
+          </button>
+        </div>
+      </header>
+
+      {/* ─── MAIN CONTENT ─────────────────────────── */}
+      <div className="flex-1 flex overflow-hidden">
+
+        {/* ─── SIDEBAR (Slide Thumbnails) ─────────── */}
+        <aside className={`w-48 xl:w-56 flex-shrink-0 ${theme.sidebarBg} backdrop-blur-xl border-r ${isDark ? 'border-white/5' : 'border-black/10'} flex flex-col`}>
+          <div className="flex-1 overflow-y-auto p-3 space-y-2">
+            {slides.map((s, idx) => (
+              <motion.button key={idx} onClick={() => goTo(idx)}
+                whileHover={{ scale: 1.02 }} whileTap={{ scale: 0.98 }}
+                className={`w-full group relative rounded-xl overflow-hidden transition-all ${
+                  idx === currentSlide
+                    ? `ring-2 ${theme.thumbnailActive} shadow-lg`
+                    : `ring-1 ${isDark ? 'ring-white/5 hover:ring-white/15' : 'ring-black/10 hover:ring-black/20'}`
+                }`}>
+                {/* Thumbnail preview */}
+                <div className="aspect-video w-full overflow-hidden rounded-xl">
+                  <div className="w-full h-full transform scale-100 origin-top-left pointer-events-none">
+                    <SlideRenderer slide={s} />
+                  </div>
+                </div>
+                {/* Slide number badge */}
+                <div className={`absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded text-[9px] font-bold ${
+                  idx === currentSlide
+                    ? 'bg-indigo-600 text-white'
+                    : isDark ? 'bg-black/50 text-white/60' : 'bg-white/80 text-gray-600'
+                }`}>
+                  {idx + 1}
+                </div>
+                {/* Delete button */}
+                {slides.length > 1 && (
+                  <button onClick={(e) => { e.stopPropagation(); deleteSlide(idx); }}
+                    className="absolute top-1.5 right-1.5 p-1 rounded bg-red-500/80 text-white opacity-0 group-hover:opacity-100 transition-opacity hover:bg-red-600">
+                    <Trash2 size={10} />
+                  </button>
+                )}
+              </motion.button>
+            ))}
+          </div>
+
+          <div className={`p-3 border-t ${isDark ? 'border-white/5' : 'border-black/10'}`}>
+            <div className={`text-center text-[10px] font-medium ${isDark ? 'text-white/30' : 'text-gray-400'}`}>
+              {slides.length} slide{slides.length !== 1 ? 's' : ''} · Use ← → keys
+            </div>
+          </div>
+        </aside>
+
+        {/* ─── CANVAS AREA ────────────────────────── */}
+        <main className={`flex-1 flex flex-col items-center justify-center p-4 md:p-8 ${theme.canvasBg} relative overflow-hidden`}>
+          {/* Background Pattern */}
+          <div className="absolute inset-0 opacity-[0.015]">
+            <div className="absolute inset-0" style={{
+              backgroundImage: `radial-gradient(circle at 1px 1px, ${isDark ? 'white' : 'black'} 0.5px, transparent 0)`,
+              backgroundSize: '20px 20px',
+            }} />
+          </div>
+
+          {/* Slide Canvas */}
+          <div className="w-full max-w-5xl relative z-10">
+            {/* Progress Bar */}
+            <div className={`h-1 rounded-full mb-4 overflow-hidden ${isDark ? 'bg-white/5' : 'bg-black/5'}`}>
+              <motion.div className="h-full bg-indigo-500 rounded-full"
+                animate={{ width: `${((currentSlide + 1) / slides.length) * 100}%` }}
+                transition={{ duration: 0.3 }} />
+            </div>
+
+            {/* The 16:9 Slide */}
+            <div className="aspect-video w-full rounded-2xl overflow-hidden slide-shadow relative">
+              <AnimatePresence mode="wait" custom={direction}>
+                <motion.div key={currentSlide}
+                  custom={direction}
+                  initial={{ opacity: 0, x: direction >= 0 ? 80 : -80 }}
+                  animate={{ opacity: 1, x: 0 }}
+                  exit={{ opacity: 0, x: direction >= 0 ? -80 : 80 }}
+                  transition={{ duration: 0.25, ease: "easeInOut" }}
+                  className="absolute inset-0">
+                  <SlideRenderer slide={slide} />
+                </motion.div>
+              </AnimatePresence>
+            </div>
+
+            {/* Navigation Controls */}
+            <div className="flex items-center justify-between mt-4">
+              <div className="flex items-center gap-1.5">
+                {slides.map((_, idx) => (
+                  <button key={idx} onClick={() => goTo(idx)}
+                    className={`h-1.5 rounded-full transition-all duration-300 ${
+                      idx === currentSlide
+                        ? `w-8 bg-indigo-500`
+                        : `w-1.5 ${isDark ? 'bg-white/15 hover:bg-white/30' : 'bg-black/15 hover:bg-black/30'}`
+                    }`} />
+                ))}
+              </div>
+
+              <div className="flex items-center gap-3">
+                <span className={`text-xs font-mono font-medium ${isDark ? 'text-white/40' : 'text-gray-400'}`}>
+                  {currentSlide + 1} / {slides.length}
+                </span>
+                <div className="flex gap-1.5">
+                  <button onClick={() => goTo(Math.max(0, currentSlide - 1))}
+                    disabled={currentSlide === 0}
+                    className={`p-2 rounded-lg transition-all disabled:opacity-20 disabled:cursor-not-allowed ${
+                      isDark ? 'bg-white/5 hover:bg-white/10 text-white/70' : 'bg-black/5 hover:bg-black/10 text-gray-600'
+                    }`}>
+                    <ChevronLeft size={16} />
+                  </button>
+                  <button onClick={() => goTo(Math.min(slides.length - 1, currentSlide + 1))}
+                    disabled={currentSlide === slides.length - 1}
+                    className="p-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white transition-all disabled:opacity-20 disabled:cursor-not-allowed">
+                    <ChevronRight size={16} />
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Speaker Notes Panel */}
+          <AnimatePresence>
+            {showNotes && slide.content.speaker_notes && (
+              <motion.div initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: 20 }}
+                className={`w-full max-w-5xl mt-4 rounded-xl p-4 border ${
+                  isDark ? 'bg-white/5 border-white/10' : 'bg-white border-black/10'
+                }`}>
+                <div className="flex items-center gap-2 mb-2">
+                  <StickyNote size={12} className={isDark ? 'text-white/40' : 'text-gray-400'} />
+                  <span className={`text-[10px] font-semibold uppercase tracking-wider ${isDark ? 'text-white/40' : 'text-gray-400'}`}>
+                    Speaker Notes
+                  </span>
+                </div>
+                <p className={`text-sm leading-relaxed ${isDark ? 'text-white/60' : 'text-gray-600'}`}>
+                  {slide.content.speaker_notes}
+                </p>
+              </motion.div>
+            )}
+          </AnimatePresence>
+        </main>
+      </div>
+
+      {/* ─── MODALS & OVERLAYS ────────────────────── */}
+      <AnimatePresence>
+        {showAIModal && (
+          <AIModal isOpen={showAIModal} onClose={() => !isGenerating && setShowAIModal(false)}
+            onGenerate={handleGenerate} isGenerating={isGenerating} />
+        )}
+      </AnimatePresence>
+
+      <AnimatePresence>
+        {isPresentMode && (
+          <PresentationMode slides={slides} startIndex={currentSlide}
+            onExit={() => setIsPresentMode(false)} />
+        )}
+      </AnimatePresence>
+
+      {/* ─── TOAST NOTIFICATIONS ──────────────────── */}
+      <AnimatePresence>
+        {toast && (
+          <motion.div initial={{ opacity: 0, y: 50 }} animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 50 }}
+            className={`fixed bottom-6 right-6 z-[60] flex items-center gap-2.5 px-4 py-3 rounded-xl shadow-2xl border backdrop-blur-xl ${
+              toast.type === "error"
+                ? 'bg-red-500/20 border-red-500/30 text-red-200'
+                : 'bg-emerald-500/20 border-emerald-500/30 text-emerald-200'
+            }`}>
+            {toast.type === "error" ? <AlertCircle size={16} /> : <CheckCircle2 size={16} />}
+            <span className="text-sm font-medium">{toast.message}</span>
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </div>
+  );
+}
+16 · Frontend index.html
+HTML
+
+<!-- frontend/index.html -->
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>DeckForge — AI Presentations</title>
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>⚡</text></svg>" />
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.jsx"></script>
+  </body>
+</html>
+17 · Frontend Vite Config
+JavaScript
+
+// frontend/vite.config.js
+import { defineConfig } from 'vite';
+import react from '@vitejs/plugin-react';
+
+export default defineConfig({
+  plugins: [react()],
+  server: {
+    host: '0.0.0.0',
+    port: 5173,
+  },
+});
+18 · Frontend PostCSS Config
+JavaScript
+
+// frontend/postcss.config.js
+export default {
+  plugins: {
+    tailwindcss: {},
+    autoprefixer: {},
+  },
+};
+19 · Frontend Dockerfile
+Dockerfile
+
+# frontend/Dockerfile
+FROM node:20-slim
+WORKDIR /app
+COPY package.json .
+RUN npm install
+COPY . .
+EXPOSE 5173
+CMD ["npm", "run", "dev"]
+How to Launch
+Bash
+
+# 1. Clone and enter the project
+cd deckforge
+
+# 2. Add your API keys
+cp .env.example .env
+# Edit .env with your GOOGLE_API_KEY and optionally UNSPLASH_ACCESS_KEY
+
+# 3. Start everything
+docker-compose up --build
+
+# 4. Open your browser
+# Frontend:  http://localhost:5173
+# Backend:   http://localhost:8000/docs  (Swagger UI)
+Without Docker (manual):
+
+Bash
+
+# Terminal 1 — Backend
+cd backend
+pip install -r requirements.txt
+cd app
+uvicorn main:app --reload --port 8000
+
+# Terminal 2 — Frontend
+cd frontend
+npm install
+npm run dev
+Architecture Innovations That Set This Apart
+Differentiator	How DeckForge Does It
+Multi-pass AI	System prompt enforces JSON schema, layout variety, and content density — with 3-attempt retry + error feedback loop
+11 cinematic layouts	Each layout is a dedicated React component with Framer Motion entrance animations, not generic templates
+Viewport-relative typography	All text uses vw units inside the 16:9 container, so slides scale perfectly from mobile to 4K
+Theme tokenization	Editor chrome and slide visuals use separate theme systems — swap editor theme without affecting slide design
+Pixel-perfect PPTX	python-pptx maps every layout to calculated EMU coordinates with proper widescreen dimensions
+Presentation mode	True fullscreen with keyboard navigation and auto-hiding controls — identical to Keynote
+Asset enrichment	Backend intercepts image_query fields, fetches from Unsplash, and injects real URLs before sending to frontend
+Zero-config defaults	Ships with a 5-slide welcome deck so the app is instantly usable before any AI call
+Toast feedback system	Every action (generate, export, delete) gives real-time visual feedback
+Progressive disclosure	Speaker notes panel, theme switcher, and AI modal are hidden until needed — clean UI by default
+
+
+
+
+
+Building a complete, AI-powered presentation generator from scratch is a fantastic challenge. It perfectly bridges the gap between advanced NLP orchestration, dynamic frontend rendering, and document manipulation—conceptually similar to the logic needed for formatting structured documents or academic papers, but applied to visual slides.
+
+A FastAPI backend paired with a React UI is the ideal tech stack here. It gives you the high-performance async capabilities needed for LLM calls on the backend, and the component-driven flexibility required for dynamic 16:9 slide layouts on the frontend.
+
+Here is the complete blueprint and execution plan to build your own "Gamma" clone.
+
+Phase 1: The Architecture & Tech Stack
+Frontend (The Canvas): React.js + Tailwind CSS. This will render the dynamic 16:9 web layouts, handle the drag-and-drop or editing interface, and manage the application state.
+
+Backend (The Brain): FastAPI (Python). Python is the absolute best choice here because it dominates the AI ecosystem and has the specific libraries you need for the final export.
+
+AI/NLP Engine: Google Gemini API, OpenAI API, or Claude. You will use this strictly to generate structured JSON outlines, not visuals.
+
+Export Engine: python-pptx. A Python library used on your backend to construct the actual .pptx files.
+
+Phase 2: Defining the "JSON Contract" (The Most Crucial Step)
+Before writing any complex logic, you must define the exact JSON structure that your FastAPI backend will send to your React frontend. This JSON is the "universal translator" between your AI text and your visual slides.
+
+Every slide generated by the LLM must conform to a schema like this:
+
+JSON
+{
+"presentation_title": "The Future of NLP",
+"slides": [
+{
+"slide_number": 1,
+"layout_type": "title_center",
+"content": {
+"title": "Natural Language Processing",
+"subtitle": "Beyond Chatbots"
+}
+},
+{
+"slide_number": 2,
+"layout_type": "split_with_image",
+"content": {
+"title": "How LLMs Work",
+"bullet_points": ["Tokenization", "Transformers", "Self-Attention"],
+"image_search_query": "neural network diagram abstract"
+}
+}
+]
+}
+Phase 3: The Backend NLP Pipeline (FastAPI)
+Your backend needs to expose an endpoint (e.g., /generate-deck) that takes the user's prompt and does the heavy lifting.
+
+Prompt Engineering: You send a strict system prompt to your LLM: "You are a presentation architect. The user wants a presentation about [Topic]. You must reply ONLY with a valid JSON object following this exact schema..."
+
+Asset Retrieval: If the LLM generates an image_search_query for a slide, your backend briefly pauses, hits an API like Unsplash or a basic Google Image search API, grabs a relevant image URL, and injects it into the JSON.
+
+Delivery: The completed, asset-rich JSON is sent back to the React frontend.
+
+Phase 4: The Frontend Render Engine (React)
+This is where the user sees the magic happen. The React app receives the JSON array and loops through it, mapping each layout_type to a specific React component.
+
+Component Mapping: You build predefined React components (<TitleCenterSlide />, <SplitWithImageSlide />, <GridSlide />).
+
+Rendering: If slide.layout_type === "split_with_image", React mounts that specific component and passes the title, bullet_points, and image_url as props.
+
+The UI Shell: These components are rendered inside a central viewer locked to a 16:9 aspect ratio (aspect-video in Tailwind), ensuring the user sees exactly what the final slide will look like.
+
+Phase 5: The Export Engine (The Final Mile)
+The user has reviewed the web-based slides, made some text edits, and clicks "Export to PPTX."
+
+The React app sends the final, edited JSON state back to a new FastAPI endpoint (/export-pptx).
+
+Your Python backend uses the python-pptx library to create a blank presentation in memory.
+
+It loops through the JSON. If it sees split_with_image, it adds a slide, calculates the coordinates (e.g., placing the title at X=1 inch, Y=0.5 inches), inserts the text boxes, downloads the image from the URL, and inserts it on the right side.
+
+FastAPI returns the compiled .pptx file to the frontend as a downloadable attachment.
+
+The Step-by-Step Execution Plan
+To avoid getting overwhelmed, build it in this exact order:
+
+Step 1: Hardcode the JSON structure. Don't touch AI yet. Just write the JSON by hand.
+
+Step 2: Build the React frontend to successfully read your hardcoded JSON and render beautiful 16:9 web layouts.
+
+Step 3: Build the FastAPI endpoint to take a user prompt, ping the LLM, and return that exact same JSON structure dynamically. Connect it to React.
+
+Step 4: Build the /export-pptx backend script to translate the JSON into a real PowerPoint file.
+
+Step 5: Add polish (themes, loading animations, editable text fields in the React UI).
+
+i need u to refine this plan in such a way that it should be best in the world and no other application should match this presentation plan give that good plan refine the idea completely and i need a production ready application
+
+kimi-k2.5-thinking
+
+Thought for 1 minute and 8 seconds
+
+The user wants a React + Tailwind CSS presentation slide deck (10 slides) with specific technical constraints:
+
+Role: Expert frontend dev (React + Tailwind)
+Topic: Deep Learning
+Technical Requirements:
+React functional components
+Strict 16:9 aspect ratio (aspect-video)
+Max width max-w-6xl (standard desktop presentation size)
+Centered in viewport with dark neutral background outside (presentation mode)
+Split-screen layout: Left 40% (title, subtitle, 3 bullet points), Right 60% (visual/diagram placeholder with subtle border, rounded corners, relevant SVG/image)
+Modern sans-serif typography, high contrast, polished UI (shadows, rounded corners, clean padding)
+Text size relative (scales within container without overflowing)
+Single file with 10 slides
+Can use other related tech stack if needed, but must be beautiful
+Implicit Requirements:
+
+Navigation between slides (next/prev or click or keyboard)
+Smooth transitions between slides
+Responsive design that maintains aspect ratio
+Deep learning themed content for all 10 slides
+Visual appeal (not just text)
+Content Strategy for 10 Deep Learning Slides:
+
+Title slide (Introduction to Deep Learning)
+What is Deep Learning? (vs ML vs AI)
+Neural Networks Basics (perceptron, layers)
+CNNs (Computer Vision) - Right side could be neural net visualization
+RNNs/LSTMs (Sequential data) - Right side could be time-series visualization
+Transformers/Attention (Modern NLP) - Right side attention mechanism viz
+Training Process (Backpropagation, Gradient Descent)
+Applications (Healthcare, Autonomous vehicles, etc.)
+Challenges (Data hunger, Black box, Compute)
+Future/Q&A or Summary
+Technical Implementation Plan:
+
+Use useState for current slide index
+Use useEffect for keyboard navigation (arrow keys)
+Create a Slide component that accepts props for content
+Use Tailwind's aspect-video for 16:9
+Use max-w-6xl for max width
+Dark background (bg-gray-900 or bg-slate-900) for the outer container
+White/light slide background for contrast
+Split layout using Flexbox or Grid (grid-cols-5 where left is 2/5 and right is 3/5, or flex with 40/60)
+Lucide-react for icons (since it's standard and beautiful)
+Framer Motion for smooth slide transitions (optional but adds "beautiful" factor - user said "can use any other related tech stack also")
+Actually, user said "can also use any other related tech stack also but what i need is something which is beautiful" - so I'll use Framer Motion for animations between slides.
+Structure:
+
+Main App component with state management
+Slide data array containing content for each of 10 slides
+Slide component renderer
+Navigation controls (dots or arrows)
+Progress indicator
+Visual Design Details:
+
+Left column:
+Title: text-4xl md:text-5xl font-bold (but need to ensure it scales, so maybe text-[clamp(1.5rem,4vw,3rem)])
+Subtitle: text-xl md:text-2xl text-gray-600
+Bullet points: Custom styled with icons, text-lg
+Right column:
+Gradient backgrounds or abstract SVG representations of neural networks
+Subtle border (border-gray-200), rounded corners (rounded-2xl), shadow (shadow-lg)
+Placeholder that looks intentional, not empty
+Responsive Scaling Strategy:
+
+Use clamp() for font sizes or vw units within the constrained aspect ratio container
+Since aspect-video maintains ratio, text can use relative units to container
+Actually, since it's a strict 16:9 container that scales down, using standard Tailwind text sizes with text-[length] that scales based on container width might be tricky. Better approach: Use percentage-based or vw-like scaling within the fixed aspect ratio container.
+Wait, if the container scales proportionally, using text-2xl etc will scale with the container width automatically because the container width changes. So standard responsive text should work fine.
+SVG Graphics for Deep Learning:
+
+Slide 1: Brain with nodes
+Slide 2: Hierarchy pyramid (AI > ML > DL)
+Slide 3: Neuron diagram
+Slide 4: Convolution layers
+Slide 5: Recurrent loop
+Slide 6: Attention heads visualization
+Slide 7: Gradient descent curve
+Slide 8: Application icons grid
+Slide 9: Warning signs/challenges
+Slide 10: Forward arrow/future
+Code Organization:
+
+Single file structure
+Imports: React, framer-motion (for animations), lucide-react (for icons)
+Data: Array of 10 slide objects
+Components: SlideViewer, Slide, Navigation, ProgressBar
+Additional Polish:
+
+Keyboard navigation (Left/Right arrows)
+Click on sides to navigate
+Smooth fade/slide transitions
+Presenter mode feel with dark surrounding
+Let me draft the content for each slide:
+
+Intro: Title "Deep Learning", Subtitle "The Engine Behind Modern AI", Bullets: [Neural Networks, Representation Learning, End-to-End Training], Visual: Abstract neural network mesh
+Hierarchy: Title "The AI Landscape", Subtitle "Where Deep Learning Fits", Bullets: [Artificial Intelligence umbrella, Machine Learning subset, Deep Learning specialization], Visual: Pyramid diagram or concentric circles
+Neural Basics: Title "Artificial Neural Networks", Subtitle "Inspired by Biological Brains", Bullets: [Input Layer receives data, Hidden Layers extract features, Output Layer predicts], Visual: Perceptron diagram with weights
+CNNs: Title "Convolutional Neural Networks", Subtitle "Seeing the World Through AI", Bullets: [Convolution filters detect edges, Pooling reduces dimensions, Fully connected for classification], Visual: Feature map visualization
+Sequence Models: Title "Sequential Learning", Subtitle "Understanding Time & Order", Bullets: [RNNs for sequences, LSTMs for long memory, Transformers for attention], Visual: Unrolled RNN or time-series flow
+Transformers: Title "The Transformer Revolution", Subtitle "Attention Is All You Need", Bullets: [Self-attention mechanism, Parallel processing, State-of-the-art NLP], Visual: Multi-head attention diagram
+Training: Title "Training Deep Networks", Subtitle "Learning From Data", Bullets: [Forward propagation, Backpropagation of errors, Gradient descent optimization], Visual: Loss landscape with gradient path
+Applications: Title "Real-World Impact", Subtitle "Deep Learning in Action", Bullets: [Computer Vision & Autonomous Vehicles, Natural Language Processing, Healthcare & Drug Discovery], Visual: Grid of application icons or collage style
+Challenges: Title "Current Limitations", Subtitle "Roadblocks to Overcome", Bullets: [Data Hunger & Labeling Costs, Black Box Interpretability, Computational Requirements], Visual: Warning symbols or barrier visuals
+Future: Title "The Road Ahead", Subtitle "Next Frontiers", Bullets: [Few-Shot Learning efficiency, Neuromorphic Computing, Artificial General Intelligence], Visual: Upward trending arrow with nodes
+Now, coding this:
+
+I'll use framer-motion for slide transitions (AnPresence) and lucide-react for bullet icons.
+
+Key technical implementation:
+
+Outer div: min-h-screen bg-gray-950 flex items-center justify-center p-4 md:p-8
+Container: w-full max-w-6xl aspect-video bg-white rounded-xl shadow-2xl overflow-hidden relative
+Inside: flex h-full with motion.div for slides
+Left side: w-[40%] p-8 md:p-12 flex flex-col justify-center
+Right side: w-[60%] p-8 md:p-12 flex items-center justify-center bg-gray-50
+Wait, 40/60 split using flex:
+
+Left: flex-[2] or w-2/5
+Right: flex-[3] or w-3/5
+Better to use flex with explicit percentages to ensure exact 40/60 as requested.
+
+For the SVG placeholders, I'll create custom SVG components for each slide to make them look professional and relevant.
+
+Also need navigation:
+
+Bottom center: Prev/Next buttons
+Bottom right: Slide counter (1/10)
+Top right: Progress bar or dots
+Keyboard support: useEffect listening for keydown on ArrowLeft and ArrowRight.
+
+Let me write the actual code structure.
+
+jsx
+
+
+import React, { useState, useEffect } from 'react';
+import { motion, AnimatePresence } from 'framer-motion';
+import { ChevronLeft, ChevronRight, Brain, Network, Layers, Eye, Clock, Zap, Cpu, Activity, AlertTriangle, Rocket } from 'lucide-react';
+const slides = [
+  {
+    id: 1,
+    title: "Deep Learning",
+    subtitle: "The Engine Behind Modern AI",
+    bullets: [
+      { icon: Brain, text: "Neural Networks mimicking biological brains" },
+      { icon: Network, text: "Hierarchical representation learning" },
+      { icon: Zap, text: "End-to-end automated feature extraction" }
+    ],
+    visual: "neural-mesh"
+  },
+  // ... 9 more slides
+];
+Visual components: I'll create a switch statement or object mapping visual types to SVG components.
+
+Actually, to keep it clean in one file, I'll create a VisualPlaceholder component that takes a type prop and returns the appropriate SVG.
+
+Styling details:
+
+Use bg-gradient-to-br for slide backgrounds to make them beautiful
+Glassmorphism effects on the right column visual container
+Inter or system font stack (Tailwind default sans is good)
+Font scaling: Since it's in a strict aspect ratio container that scales, I'll use responsive text classes:
+
+Title: text-3xl md:text-4xl lg:text-5xl font-extrabold tracking-tight
+But to ensure no overflow, maybe text-[clamp(1.5rem,3vw,3rem)] - wait, clamp might not be supported in all contexts but is widely supported now. Tailwind supports arbitrary values in clamp.
+Actually, simpler: text-4xl with leading-tight and ensure the container doesn't let it overflow with proper flex layout.
+
+Let me refine the visual SVGs. Each should be unique and thematic:
+
+Neural Mesh: Glowing nodes connected by lines
+Hierarchy: Stacked layers/pyramid
+Perceptron: Input nodes, weights, activation
+CNN: Grid with filters scanning
+RNN: Loop with time steps
+Transformer: Attention lines between tokens
+Training: 3D loss landscape
+Applications: Grid of icons
+Challenges: Broken chain or warning
+Future: Upward graph
+I'll implement these as inline SVGs for zero dependencies and crisp rendering.
+
+Navigation UI:
+
+Absolute positioned at bottom center
+Semi-transparent buttons with hover effects
+Slide indicators (dots)
+Final check on requirements:
+
+16:9 aspect ratio: Yes (aspect-video)
+Max-w-6xl: Yes
+Centered with dark background: Yes
+Split screen 40/60: Yes
+Left: Title, subtitle, 3 bullets: Yes
+Right: Visual placeholder with border, rounded, relevant SVG: Yes
+10 slides: Yes
+Single file: Yes
+Beautiful: Will use gradients, shadows, smooth animations, glassmorphism
+Let's code.
+
+Here is a complete, single-file React application featuring a stunning 10-slide presentation on Deep Learning. It uses React, Tailwind CSS, Framer Motion (for cinematic slide transitions), and Lucide React (for iconography).
+
+The layout maintains a strict 16:9 cinematic aspect ratio, scales responsively up to max-w-6xl, and features the exact 40/60 split-screen design you requested.
+
+React
+
+import React, { useState, useEffect } from 'react';
+import { motion, AnimatePresence } from 'framer-motion';
+import { 
+  ChevronLeft, 
+  ChevronRight, 
+  Brain, 
+  Network, 
+  Layers, 
+  Eye, 
+  Clock, 
+  Zap, 
+  Cpu, 
+  Activity, 
+  AlertTriangle, 
+  Rocket,
+  Target,
+  BarChart3,
+  Database
+} from 'lucide-react';
+
+// Slide Data Structure
+const slides = [
+  {
+    id: 1,
+    title: "Deep Learning",
+    subtitle: "The Engine Behind Modern Artificial Intelligence",
+    bullets: [
+      { icon: Brain, text: "Neural architectures mimicking biological cognition" },
+      { icon: Network, text: "Hierarchical representation learning from raw data" },
+      { icon: Zap, text: "End-to-end automated feature extraction" }
+    ],
+    theme: "neural-mesh",
+    gradient: "from-indigo-600 to-purple-700"
+  },
+  {
+    id: 2,
+    title: "The AI Landscape",
+    subtitle: "Understanding the Hierarchy",
+    bullets: [
+      { icon: Target, text: "Artificial Intelligence: The broad umbrella" },
+      { icon: Layers, text: "Machine Learning: Data-driven algorithms" },
+      { icon: Cpu, text: "Deep Learning: Multi-layer neural networks" }
+    ],
+    theme: "hierarchy",
+    gradient: "from-blue-600 to-cyan-600"
+  },
+  {
+    id: 3,
+    title: "Neural Network Basics",
+    subtitle: "The Building Blocks of Intelligence",
+    bullets: [
+      { icon: Activity, text: "Input Layer: Receiving raw data signals" },
+      { icon: Network, text: "Hidden Layers: Extracting abstract features" },
+      { icon: Target, text: "Output Layer: Generating predictions" }
+    ],
+    theme: "perceptron",
+    gradient: "from-violet-600 to-fuchsia-700"
+  },
+  {
+    id: 4,
+    title: "Convolutional Networks",
+    subtitle: "Computer Vision Revolution",
+    bullets: [
+      { icon: Eye, text: "Convolution Filters: Detecting edges & textures" },
+      { icon: Layers, text: "Pooling Layers: Reducing dimensionality" },
+      { icon: Zap, text: "Feature Maps: Hierarchical visual understanding" }
+    ],
+    theme: "cnn",
+    gradient: "from-rose-600 to-orange-600"
+  },
+  {
+    id: 5,
+    title: "Sequential Learning",
+    subtitle: "Understanding Time & Context",
+    bullets: [
+      { icon: Clock, text: "Recurrent Connections: Memory of past inputs" },
+      { icon: Activity, text: "LSTM Gates: Managing long-term dependencies" },
+      { icon: Network, text: "Temporal Dynamics: Sequence-to-sequence modeling" }
+    ],
+    theme: "rnn",
+    gradient: "from-emerald-600 to-teal-700"
+  },
+  {
+    id: 6,
+    title: "The Transformer Era",
+    subtitle: "Attention Is All You Need",
+    bullets: [
+      { icon: Zap, text: "Self-Attention: Global context awareness" },
+      { icon: Network, text: "Multi-Head Attention: Parallel perspective capture" },
+      { icon: Rocket, text: "State-of-the-art NLP & Foundation Models" }
+    ],
+    theme: "transformer",
+    gradient: "from-amber-600 to-red-600"
+  },
+  {
+    id: 7,
+    title: "Training at Scale",
+    subtitle: "Optimization & Learning",
+    bullets: [
+      { icon: BarChart3, text: "Forward Propagation: Computing predictions" },
+      { icon: Activity, text: "Backpropagation: Calculating gradients" },
+      { icon: Target, text: "Gradient Descent: Minimizing loss functions" }
+    ],
+    theme: "training",
+    gradient: "from-sky-600 to-indigo-700"
+  },
+  {
+    id: 8,
+    title: "Real-World Impact",
+    subtitle: "Applications Transforming Industries",
+    bullets: [
+      { icon: Eye, text: "Autonomous Vehicles & Computer Vision" },
+      { icon: Brain, text: "Drug Discovery & Medical Diagnosis" },
+      { icon: Zap, text: "Generative AI & Creative Tools" }
+    ],
+    theme: "applications",
+    gradient: "from-pink-600 to-rose-700"
+  },
+  {
+    id: 9,
+    title: "Current Challenges",
+    subtitle: "Roadblocks to Overcome",
+    bullets: [
+      { icon: Database, text: "Data Hunger: Massive labeled datasets required" },
+      { icon: AlertTriangle, text: "Black Box Problem: Interpretability concerns" },
+      { icon: Cpu, text: "Compute Costs: Energy & hardware requirements" }
+    ],
+    theme: "challenges",
+    gradient: "from-slate-700 to-slate-900"
+  },
+  {
+    id: 10,
+    title: "The Future Horizon",
+    subtitle: "Next Frontiers in AI",
+    bullets: [
+      { icon: Target, text: "Few-Shot Learning: Efficiency in training" },
+      { icon: Cpu, text: "Neuromorphic Computing: Brain-like hardware" },
+      { icon: Rocket, text: "Artificial General Intelligence (AGI)" }
+    ],
+    theme: "future",
+    gradient: "from-indigo-800 to-purple-900"
+  }
+];
+
+// Visual Components for Right Column
+const VisualPlaceholder = ({ theme, gradient }) => {
+  const containerClass = "w-full h-full rounded-2xl border border-white/20 shadow-2xl overflow-hidden relative bg-white/5 backdrop-blur-sm";
+  
+  switch (theme) {
+    case 'neural-mesh':
+      return (
+        <div className={`${containerClass} bg-gradient-to-br ${gradient} flex items-center justify-center`}>
+          <svg viewBox="0 0 400 300" className="w-full h-full opacity-80">
+            <defs>
+              <filter id="glow">
+                <feGaussianBlur stdDeviation="3" result="coloredBlur"/>
+                <feMerge>
+                  <feMergeNode in="coloredBlur"/>
+                  <feMergeNode in="SourceGraphic"/>
+                </feMerge>
+              </filter>
+            </defs>
+            {[...Array(6)].map((_, i) => (
+              [...Array(5)].map((_, j) => (
+                <g key={`${i}-${j}`}>
+                  <circle cx={60 + i * 60} cy={50 + j * 50} r="6" fill="white" filter="url(#glow)" opacity="0.9" />
+                  {i < 5 && <line x1={60 + i * 60} y1={50 + j * 50} x2={120 + i * 60} y2={50 + j * 50} stroke="rgba(255,255,255,0.3)" strokeWidth="1" />}
+                  {j < 4 && <line x1={60 + i * 60} y1={50 + j * 50} x2={60 + i * 60} y2={100 + j * 50} stroke="rgba(255,255,255,0.2)" strokeWidth="1" />}
+                  {i < 5 && j < 4 && <line x1={60 + i * 60} y1={50 + j * 50} x2={120 + i * 60} y2={100 + j * 50} stroke="rgba(255,255,255,0.15)" strokeWidth="1" />}
+                </g>
+              ))
+            ))}
+          </svg>
+          <div className="absolute inset-0 bg-gradient-to-t from-black/30 to-transparent" />
+        </div>
+      );
+      
+    case 'hierarchy':
+      return (
+        <div className={`${containerClass} bg-gradient-to-br ${gradient} flex flex-col items-center justify-center p-8`}>
+          <div className="w-48 h-16 bg-white/20 rounded-lg backdrop-blur-md flex items-center justify-center text-white font-bold text-lg shadow-lg mb-4 border border-white/30">
+            Artificial Intelligence
+          </div>
+          <div className="w-36 h-14 bg-white/30 rounded-lg backdrop-blur-md flex items-center justify-center text-white font-bold shadow-lg mb-4 border border-white/40">
+            Machine Learning
+          </div>
+          <div className="w-28 h-12 bg-white rounded-lg flex items-center justify-center text-indigo-700 font-bold shadow-xl border-2 border-white">
+            Deep Learning
+          </div>
+        </div>
+      );
+
+    case 'perceptron':
+      return (
+        <div className={`${containerClass} bg-gradient-to-br ${gradient} flex items-center justify-center`}>
+          <svg viewBox="0 0 400 300" className="w-full h-full">
+            <circle cx="80" cy="100" r="15" fill="white" opacity="0.9" />
+            <circle cx="80" cy="200" r="15" fill="white" opacity="0.9" />
+            <circle cx="200" cy="150" r="25" fill="white" opacity="1" stroke="rgba(255,255,255,0.5)" strokeWidth="3" />
+            <circle cx="320" cy="150" r="15" fill="white" opacity="0.9" />
+            <line x1="95" y1="100" x2="175" y2="140" stroke="white" strokeWidth="3" opacity="0.7" />
+            <line x1="95" y1="200" x2="175" y2="160" stroke="white" strokeWidth="3" opacity="0.7" />
+            <line x1="225" y1="150" x2="305" y2="150" stroke="white" strokeWidth="4" opacity="0.8" />
+            <text x="200" y="150" textAnchor="middle" fill="#7c3aed" fontSize="20" fontWeight="bold" dy=".3em">∑</text>
+          </svg>
+        </div>
+      );
+
+    case 'cnn':
+      return (
+        <div className={`${containerClass} bg-gradient-to-br ${gradient} flex items-center justify-center`}>
+          <div className="grid grid-cols-3 gap-2 p-4">
+            {[...Array(9)].map((_, i) => (
+              <div key={i} className={`w-16 h-16 rounded-lg ${i === 4 ? 'bg-white shadow-lg scale-110 z-10' : 'bg-white/20 backdrop-blur-sm'} border border-white/30`} />
+            ))}
+          </div>
+          <div className="absolute bottom-4 right-4 w-20 h-20 bg-white/90 rounded-full flex items-center justify-center shadow-xl">
+            <div className="w-12 h-12 border-4 border-orange-500 rounded-sm" />
+          </div>
+        </div>
+      );
+
+    case 'rnn':
+      return (
+        <div className={`${containerClass} bg-gradient-to-br ${gradient} flex items-center justify-center`}>
+          <svg viewBox="0 0 400 200" className="w-full h-full">
+            <defs>
+              <marker id="arrowhead" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+                <polygon points="0 0, 10 3.5, 0 7" fill="white" opacity="0.8" />
+              </marker>
+            </defs>
+            {[100, 200, 300].map((x, i) => (
+              <g key={i}>
+                <circle cx={x} cy="100" r="20" fill="white" opacity="0.9" />
+                <text x={x} y="100" textAnchor="middle" fill="#0d9488" fontSize="14" fontWeight="bold" dy=".3em">h{t}</text>
+                {i < 2 && <line x1={120} y1="100" x2={180} y2="100" stroke="white" strokeWidth="3" markerEnd="url(#arrowhead)" opacity="0.8" />}
+                <path d={`M ${x} 120 Q ${x} 160 ${x-40} 160 Q ${x-80} 160 ${x-80} 120`} fill="none" stroke="rgba(255,255,255,0.4)" strokeWidth="2" strokeDasharray="5,5" />
+              </g>
+            ))}
+          </svg>
+        </div>
+      );
+
+    case 'transformer':
+      return (
+        <div className={`${containerClass} bg-gradient-to-br ${gradient} flex items-center justify-center`}>
+          <svg viewBox="0 0 300 300" className="w-full h-full">
+            {[0, 1, 2, 3].map((i) => (
+              <g key={i}>
+                <circle cx={80} cy={80 + i * 60} r="12" fill="white" opacity="0.9" />
+                <circle cx={220" cy={80 + i * 60} r="12" fill="white" opacity="0.9" />
+                {[0, 1, 2, 3].map((j) => (
+                  <line key={j} x1="92" y1={80 + i * 60} x2="208" y2={80 + j * 60} stroke="rgba(255,255,255,0.3)" strokeWidth="1" />
+                ))}
+              </g>
+            ))}
+            <text x="150" y="150" textAnchor="middle" fill="white" fontSize="24" fontWeight="bold" opacity="0.9">Attention</text>
+          </svg>
+        </div>
+      );
+
+    case 'training':
+      return (
+        <div className={`${containerClass} bg-gradient-to-br ${gradient} flex items-center justify-center relative`}>
+          <svg viewBox="0 0 400 250" className="w-full h-full">
+            <path d="M 50 200 Q 150 50 250 150 T 350 100" fill="none" stroke="rgba(255,255,255,0.3)" strokeWidth="3" />
+            <path d="M 50 200 Q 150 50 200 120" fill="none" stroke="white" strokeWidth="4" strokeLinecap="round" />
+            <circle cx="200" cy="120" r="8" fill="white" />
+            <polygon points="200,120 220,110 220,130" fill="white" opacity="0.8" />
+          </svg>
+          <div className="absolute bottom-6 left-6 text-white/80 font-mono text-sm">Loss Landscape</div>
+        </div>
+      );
+
+    case 'applications':
+      return (
+        <div className={`${containerClass} bg-gradient-to-br ${gradient} grid grid-cols-2 gap-4 p-8`}>
+          {[Car, Heart, MessageSquare, Image].map((Icon, i) => (
+            <div key={i} className="bg-white/20 backdrop-blur-md rounded-xl flex items-center justify-center border border-white/30 shadow-lg">
+              <Icon size={48} className="text-white" />
+            </div>
+          ))}
+        </div>
+      );
+
+    case 'challenges':
+      return (
+        <div className={`${containerClass} bg-gradient-to-br ${gradient} flex items-center justify-center`}>
+          <div className="relative">
+            <div className="w-32 h-32 border-8 border-white/30 rounded-full" />
+            <div className="absolute top-0 left-0 w-32 h-32 border-8 border-white rounded-full border-t-transparent border-r-transparent rotate-45" />
+            <div className="absolute inset-0 flex items-center justify-center">
+              <AlertTriangle size={48} className="text-white" />
+            </div>
+          </div>
+        </div>
+      );
+
+    case 'future':
+      return (
+        <div className={`${containerClass} bg-gradient-to-br ${gradient} flex items-center justify-center`}>
+          <svg viewBox="0 0 400 200" className="w-full h-full">
+            <defs>
+              <linearGradient id="grad1" x1="0%" y1="0%" x2="100%" y2="0%">
+                <stop offset="0%" style={{stopColor:'rgba(255,255,255,0.2)', stopOpacity:1}} />
+                <stop offset="100%" style={{stopColor:'white', stopOpacity:1}} />
+              </linearGradient>
+            </defs>
+            <path d="M 50 150 L 150 150 L 200 100 L 300 100 L 350 50" fill="none" stroke="url(#grad1)" strokeWidth="6" strokeLinecap="round" strokeLinejoin="round" />
+            <polygon points="350,50 340,70 360,70" fill="white" />
+            <circle cx="150" cy="150" r="6" fill="white" />
+            <circle cx="200" cy="100" r="6" fill="white" />
+            <circle cx="300" cy="100" r="6" fill="white" />
+          </svg>
+        </div>
+      );
+
+    default:
+      return <div className={`${containerClass} bg-gradient-to-br ${gradient}`} />;
+  }
+};
+
+// Main Presentation Component
+export default function PresentationDeck() {
+  const [currentSlide, setCurrentSlide] = useState(0);
+  const [direction, setDirection] = useState(0);
+
+  useEffect(() => {
+    const handleKeyDown = (e) => {
+      if (e.key === 'ArrowRight' || e.key === ' ') {
+        nextSlide();
+      } else if (e.key === 'ArrowLeft') {
+        prevSlide();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [currentSlide]);
+
+  const nextSlide = () => {
+    if (currentSlide < slides.length - 1) {
+      setDirection(1);
+      setCurrentSlide(curr => curr + 1);
+    }
+  };
+
+  const prevSlide = () => {
+    if (currentSlide > 0) {
+      setDirection(-1);
+      setCurrentSlide(curr => curr - 1);
+    }
+  };
+
+  const slideVariants = {
+    enter: (direction) => ({
+      x: direction > 0 ? 1000 : -1000,
+      opacity: 0
+    }),
+    center: {
+      zIndex: 1,
+      x: 0,
+      opacity: 1
+    },
+    exit: (direction) => ({
+      zIndex: 0,
+      x: direction < 0 ? 1000 : -1000,
+      opacity: 0
+    })
+  };
+
+  return (
+    <div className="min-h-screen bg-gray-950 flex items-center justify-center p-4 md:p-8 font-sans">
+      {/* Main Presentation Container - Strict 16:9 Aspect Ratio */}
+      <div className="w-full max-w-6xl aspect-video bg-white rounded-2xl shadow-2xl overflow-hidden relative">
+        
+        {/* Slide Content */}
+        <AnimatePresence initial={false} custom={direction} mode="wait">
+          <motion.div
+            key={currentSlide}
+            custom={direction}
+            variants={slideVariants}
+            initial="enter"
+            animate="center"
+            exit="exit"
+            transition={{
+              x: { type: "spring", stiffness: 300, damping: 30 },
+              opacity: { duration: 0.2 }
+            }}
+            className="absolute inset-0 flex"
+          >
+            {/* Left Column - 40% */}
+            <div className="w-[40%] h-full bg-white p-8 md:p-12 lg:p-16 flex flex-col justify-center relative z-10">
+              <motion.div
+                initial={{ opacity: 0, y: 20 }}
+                animate={{ opacity: 1, y: 0 }}
+                transition={{ delay: 0.2 }}
+              >
+                <h1 className="text-3xl md:text-4xl lg:text-5xl font-extrabold text-gray-900 leading-tight mb-4 tracking-tight">
+                  {slides[currentSlide].title}
+                </h1>
+                <h2 className="text-lg md:text-xl lg:text-2xl text-gray-600 font-medium mb-8 leading-relaxed">
+                  {slides[currentSlide].subtitle}
+                </h2>
+                
+                <div className="space-y-4">
+                  {slides[currentSlide].bullets.map((bullet, idx) => (
+                    <motion.div
+                      key={idx}
+                      initial={{ opacity: 0, x: -20 }}
+                      animate={{ opacity: 1, x: 0 }}
+                      transition={{ delay: 0.3 + idx * 0.1 }}
+                      className="flex items-start space-x-3 group"
+                    >
+                      <div className="flex-shrink-0 w-8 h-8 rounded-lg bg-gray-100 flex items-center justify-center group-hover:bg-indigo-100 transition-colors duration-300">
+                        <bullet.icon size={18} className="text-gray-700 group-hover:text-indigo-600" />
+                      </div>
+                      <p className="text-gray-700 text-base md:text-lg leading-snug pt-1 font-medium">
+                        {bullet.text}
+                      </p>
+                    </motion.div>
+                  ))}
+                </div>
+              </motion.div>
+            </div>
+
+            {/* Right Column - 60% */}
+            <div className="w-[60%] h-full bg-gray-50 p-8 md:p-12 flex items-center justify-center relative overflow-hidden">
+              {/* Background Pattern */}
+              <div className="absolute inset-0 opacity-[0.03]">
+                <div className="absolute inset-0" style={{
+                  backgroundImage: 'radial-gradient(circle at 1px 1px, black 1px, transparent 0)',
+                  backgroundSize: '24px 24px'
+                }} />
+              </div>
+              
+              <motion.div 
+                className="w-full h-full max-h-[80%] relative"
+                initial={{ scale: 0.9, opacity: 0 }}
+                animate={{ scale: 1, opacity: 1 }}
+                transition={{ delay: 0.3, type: "spring", stiffness: 200 }}
+              >
+                <VisualPlaceholder 
+                  theme={slides[currentSlide].theme} 
+                  gradient={slides[currentSlide].gradient} 
+                />
+              </motion.div>
+            </div>
+          </motion.div>
+        </AnimatePresence>
+
+        {/* Navigation Controls */}
+        <div className="absolute bottom-6 left-0 right-0 flex items-center justify-between px-8 z-20 pointer-events-none">
+          <div className="flex space-x-2 pointer-events-auto">
+            {slides.map((_, idx) => (
+              <button
+                key={idx}
+                onClick={() => {
+                  setDirection(idx > currentSlide ? 1 : -1);
+                  setCurrentSlide(idx);
+                }}
+                className={`w-2 h-2 rounded-full transition-all duration-300 ${
+                  idx === currentSlide ? 'bg-gray-800 w-8' : 'bg-gray-300 hover:bg-gray-400'
+                }`}
+                aria-label={`Go to slide ${idx + 1}`}
+              />
+            ))}
+          </div>
+          
+          <div className="flex items-center space-x-4 pointer-events-auto">
+            <span className="text-gray-400 font-mono text-sm font-medium">
+              {currentSlide + 1} / {slides.length}
+            </span>
+            <div className="flex space-x-2">
+              <button
+                onClick={prevSlide}
+                disabled={currentSlide === 0}
+                className="p-2 rounded-full bg-white/80 backdrop-blur-sm border border-gray-200 text-gray-700 hover:bg-white hover:border-gray-300 disabled:opacity-30 disabled:cursor-not-allowed transition-all shadow-sm"
+                aria-label="Previous slide"
+              >
+                <ChevronLeft size={20} />
+              </button>
+              <button
+                onClick={nextSlide}
+                disabled={currentSlide === slides.length - 1}
+                className="p-2 rounded-full bg-gray-900 text-white hover:bg-gray-800 disabled:opacity-30 disabled:cursor-not-allowed transition-all shadow-lg"
+                aria-label="Next slide"
+              >
+                <ChevronRight size={20} />
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* Progress Bar */}
+        <div className="absolute top-0 left-0 h-1 bg-gray-200 w-full">
+          <motion.div 
+            className="h-full bg-gray-900"
+            initial={{ width: 0 }}
+            animate={{ width: `${((currentSlide + 1) / slides.length) * 100}%` }}
+            transition={{ duration: 0.3 }}
+          />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// Missing icon imports for Applications slide
+function Car({ size, className }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className}>
+      <path d="M14 16H9m10 0h3v-3.15a1 1 0 0 0-.84-.99L16 11l-2.7-3.6a1 1 0 0 0-.8-.4H5.24a2 2 0 0 0-1.8 1.1l-.8 1.63A6 6 0 0 0 2 12.42V16h2" />
+      <circle cx="6.5" cy="16.5" r="2.5" />
+      <circle cx="16.5" cy="16.5" r="2.5" />
+    </svg>
+  );
+}
+
+function Heart({ size, className }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className}>
+      <path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z" />
+    </svg>
+  );
+}
+
+function MessageSquare({ size, className }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className}>
+      <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+    </svg>
+  );
+}
+
+function Image({ size, className }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className}>
+      <rect width="18" height="18" x="3" y="3" rx="2" ry="2" />
+      <circle cx="9" cy="9" r="2" />
+      <path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21" />
+    </svg>
+  );
+}
+Key Features:
+Strict 16:9 Cinematic Ratio: Uses aspect-video and max-w-6xl to ensure the presentation looks like a professional Keynote/PowerPoint deck, centered on a dark theater-like background.
+
+40/60 Split Layout: Implemented using explicit percentage widths (w-[40%] and w-[60%]) with the left side for typography and the right side for custom SVG visualizations.
+
+10 Thematic Slides: Covers the full deep learning narrative arc—from basic concepts to Transformers, training mechanics, and future challenges.
+
+Responsive Typography: Uses relative sizing (text-3xl md:text-4xl lg:text-5xl) that scales gracefully within the fixed aspect ratio container without overflowing.
+
+Smooth Interactions:
+
+Framer Motion handles slide transitions with spring physics
+Keyboard navigation (Left/Right arrows)
+Clickable progress dots
+Animated progress bar at the top
+Custom Visuals: Each slide has a unique, hand-coded SVG visualization (neural meshes, hierarchy diagrams, attention mechanisms) that renders crisply at any size.
+
+Polished UI: Features glassmorphism effects (backdrop-blur), subtle grid patterns, gradient backgrounds, and shadow play for a modern "Gamma/Tome" aesthetic.
+
+
+
+
+
+Role: You are an expert frontend developer specializing in React and Tailwind CSS.
+
+Task: Create a responsive web layout that functions exactly like a modern presentation slide (similar to Gamma or Tome) for the topic: Deep learning
+
+Technical Requirements:
+
+Framework: React (functional components) and Tailwind CSS.
+
+Dimensions: The main container MUST maintain a strict 16:9 aspect ratio (use Tailwind's aspect-video). It should scale responsively but max out at a standard desktop presentation size (e.g., max-w-6xl).
+
+Centering: The slide container should be perfectly centered in the middle of the viewport with a dark, neutral background outside of the slide to mimic a presentation viewing mode.
+
+Layout Structure (Split-Screen): Inside the 16:9 slide, create a modern split-screen layout.
+
+Left Column (40%): A large, bold title, a brief subtitle, and 3 stylized bullet points.
+
+Right Column (60%): A placeholder for a large visual or diagram, styled with a subtle border, rounded corners, and a placeholder image or generic SVG graphic relevant to the topic.
+
+Styling & Typography: Use modern sans-serif typography, high-contrast text, and a polished UI aesthetic (subtle shadows, rounded corners, clean padding). Ensure the text size is relative so it scales properly within the 16:9 container without overflowing. u can also use any other related tech stack also but what i need is something which is beautiful give me 10 slides in single file
+
