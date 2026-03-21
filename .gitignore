@@ -106,11 +106,19 @@ pnpm-debug.log*
 # Build outputs
 frontend/dist/
 frontend/build/
+frontend/.vite/
+.vite/
 dist/
 build/
 .next/
 out/
 *.tsbuildinfo
+
+# TypeScript
+*.tsbuildinfo
+
+# Vite
+.vite/
 
 # Testing
 coverage/
@@ -238,3 +246,20 @@ test-results/
 # Local configs
 config.local.py
 settings.local.py
+
+# Vercel/Netlify
+.vercel/
+.netlify/
+
+# pnpm
+pnpm-lock.yaml
+
+# bun
+bun.lockb
+
+# Turborepo
+.turbo/
+
+# ESLint
+.eslintcache
+*.eslintcache

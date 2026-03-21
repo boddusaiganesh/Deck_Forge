@@ -910,6 +910,193 @@ async def get_suggestions_endpoint(request: GetSuggestionsRequest):
 
 
 # ══════════════════════════════════════════════════════════
+#  BLOCK-LEVEL AI EDITING (Phase 3)
+# ══════════════════════════════════════════════════════════
+
+class AIEditBlockRequest(BaseModel):
+    """Request to edit a single block with AI."""
+    card_id: str
+    block_id: Optional[str] = None
+    block_type: Optional[str] = None
+    instruction: str
+    current_content: Optional[str] = None
+
+
+class AIEditCardRequest(BaseModel):
+    """Request to edit an entire card with AI."""
+    card_id: str
+    instruction: str
+    card_content: Optional[str] = None
+
+
+class AIQuickActionRequest(BaseModel):
+    """Request for quick AI text transformations."""
+    action: Literal["rewrite", "shorten", "expand", "simplify", "formalize", "add_data", "translate", "add_speaker_notes"]
+    content: str
+    language: Optional[str] = None
+
+
+class AIGenerateBlockRequest(BaseModel):
+    """Request to generate a new block from description."""
+    card_id: str
+    block_type: Optional[str] = None
+    prompt: Optional[str] = None
+    description: Optional[str] = None
+    context: Optional[str] = None
+
+
+@app.post("/api/ai/edit-block", dependencies=[Depends(require_api_access), Depends(rate_limit_general), Depends(rate_limit_generate)], responses={500: {"description": "Internal server error"}, 401: {"description": "Unauthorized"}, 429: {"description": "Too many requests"}})
+async def ai_edit_block(
+    request: AIEditBlockRequest,
+    current_user: User = Depends(get_current_user)
+):
+    """
+    Edit a single block with AI.
+    
+    Allows users to make specific changes to a block's content
+    using natural language instructions.
+    """
+    from app.services.generation_pipeline import GenerationPipeline
+    
+    pipeline = GenerationPipeline()
+    
+    logger.info(f"AI edit block: card={request.card_id}, instruction='{request.instruction[:50]}...'")
+    
+    try:
+        result = await pipeline.edit_block(
+            block_id=request.block_id,
+            instruction=request.instruction,
+            current_content=request.current_content,
+            context={"audience": "general", "deck_topic": ""}
+        )
+        
+        return {"content": result, "success": True}
+        
+    except Exception as e:
+        logger.error(f"Block edit failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/ai/edit-card", dependencies=[Depends(require_api_access), Depends(rate_limit_general), Depends(rate_limit_generate)], responses={500: {"description": "Internal server error"}, 401: {"description": "Unauthorized"}, 429: {"description": "Too many requests"}})
+async def ai_edit_card(
+    request: AIEditCardRequest,
+    current_user: User = Depends(get_current_user)
+):
+    """
+    Edit an entire card with AI.
+    
+    Allows users to redesign or modify an entire card
+    using natural language instructions.
+    """
+    from app.services.generation_pipeline import GenerationPipeline
+    
+    pipeline = GenerationPipeline()
+    
+    logger.info(f"AI edit card: card={request.card_id}, instruction='{request.instruction[:50]}...'")
+    
+    try:
+        result = await pipeline.edit_card(
+            card_id=request.card_id,
+            instruction=request.instruction,
+            card_content=request.card_content,
+            context={"audience": "general", "deck_topic": ""}
+        )
+        
+        return {"content": result, "success": True}
+        
+    except Exception as e:
+        logger.error(f"Card edit failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/ai/quick-action", dependencies=[Depends(require_api_access), Depends(rate_limit_general), Depends(rate_limit_generate)], responses={500: {"description": "Internal server error"}, 401: {"description": "Unauthorized"}, 429: {"description": "Too many requests"}})
+async def ai_quick_action(
+    request: AIQuickActionRequest,
+    current_user: User = Depends(get_current_user)
+):
+    """
+    Apply quick AI transformations to text content.
+    
+    Available actions:
+    - rewrite: Rewrite with better phrasing
+    - shorten: Make the text more concise
+    - expand: Add more detail to the text
+    - simplify: Make the text easier to understand
+    - formalize: Make the tone more professional
+    - add_data: Inject relevant statistics and data
+    - translate: Translate to specified language
+    - add_speaker_notes: Generate speaker notes for content
+    """
+    from app.services.generation_pipeline import GenerationPipeline
+    
+    pipeline = GenerationPipeline()
+    
+    action_descriptions = {
+        "rewrite": "Rewrite this text with improved phrasing while maintaining the same meaning",
+        "shorten": "Make this text more concise while keeping the key points",
+        "expand": "Add more detail and depth to this text",
+        "simplify": "Simplify this text to be easier to understand",
+        "formalize": "Make this text more professional and formal",
+        "add_data": "Add relevant statistics and data to support this content",
+        "translate": f"Translate this text to {request.language or 'English'}",
+        "add_speaker_notes": "Write speaker notes for presenting this content"
+    }
+    
+    instruction = action_descriptions.get(request.action, f"Apply {request.action} to this content")
+    
+    if request.language and request.action != "translate":
+        instruction = f"{instruction}. Translate to {request.language}."
+    
+    logger.info(f"AI quick action: action={request.action}")
+    
+    try:
+        result = await pipeline.edit_block(
+            instruction=instruction,
+            current_content=request.content
+        )
+        
+        return {"result": result, "action": request.action, "success": True}
+        
+    except Exception as e:
+        logger.error(f"Quick action failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/ai/generate-block", dependencies=[Depends(require_api_access), Depends(rate_limit_general), Depends(rate_limit_generate)], responses={500: {"description": "Internal server error"}, 401: {"description": "Unauthorized"}, 429: {"description": "Too many requests"}})
+async def ai_generate_block(
+    request: AIGenerateBlockRequest,
+    current_user: User = Depends(get_current_user)
+):
+    """
+    Generate a new block from a text description.
+    
+    Creates content blocks (heading, text, list, chart, etc.)
+    based on natural language descriptions.
+    """
+    from app.services.generation_pipeline import GenerationPipeline
+    
+    pipeline = GenerationPipeline()
+    
+    prompt = request.prompt or request.description or ""
+    
+    logger.info(f"AI generate block: card={request.card_id}, prompt='{prompt[:50]}...'")
+    
+    try:
+        result = await pipeline.generate_block(
+            card_id=request.card_id,
+            block_type=request.block_type,
+            prompt=prompt,
+            context=request.context or ""
+        )
+        
+        return {"content": result, "block_type": request.block_type, "success": True}
+        
+    except Exception as e:
+        logger.error(f"Block generation failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# ══════════════════════════════════════════════════════════
 #  PARALLEL GENERATION (Phase 7)
 # ══════════════════════════════════════════════════════════
 

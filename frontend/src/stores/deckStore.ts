@@ -1,15 +1,19 @@
+// frontend/src/stores/deckStore.ts
 import { create } from 'zustand';
 import { devtools, persist } from 'zustand/middleware';
 import { immer } from 'zustand/middleware/immer';
-import type { Deck, Card, Block, OutlineItem, GenerationProgress } from '../types';
+import type { Deck, Card, Block, OutlineItem, GenerationProgress, ThemeConfig, AutoSaveState, GenerationOutline } from '../types';
+import { api } from '../services/api';
+
+const generateId = () => crypto.randomUUID();
 
 interface DeckState {
   // All decks
   decks: Deck[];
   isLoading: boolean;
 
-  // Current Deck
-  currentDeck: Deck | null;
+  // Current Deck (consolidated - use only 'deck')
+  deck: Deck | null;
   activeCardId: string | null;
   activeBlockId: string | null;
   selectedBlockIds: string[];
@@ -23,6 +27,10 @@ interface DeckState {
   undoStack: Deck[];
   redoStack: Deck[];
 
+  // Auto-save
+  autoSaveState: AutoSaveState;
+  lastSavedVersion: number;
+
   // Computed
   canUndo: boolean;
   canRedo: boolean;
@@ -31,22 +39,25 @@ interface DeckState {
   loadDecks: () => Promise<void>;
   loadDeck: (deckId: string) => Promise<Deck | null>;
   createDeck: (data?: Partial<Deck>) => Deck;
-  saveDeck: (deck: Deck) => Promise<void>;
+  saveDeck: (deck?: Deck) => Promise<void>;
   deleteDeck: (deckId: string) => Promise<void>;
   setDeck: (deck: Deck | null) => void;
   updateDeckTitle: (title: string) => void;
+  updateTheme: (theme: ThemeConfig) => void;
 
   // Card operations
   setActiveCard: (cardId: string) => void;
-  addCard: (layout?: string, afterCardId?: string) => Card;
+  addCard: (card?: Partial<Card>, afterCardId?: string) => Card;
   updateCard: (cardId: string, updates: Partial<Card>) => void;
   deleteCard: (cardId: string) => void;
   reorderCards: (fromIndex: number, toIndex: number) => void;
   duplicateCard: (cardId: string) => void;
+  moveCard: (cardId: string, newIndex: number) => void;
+  setCardLayout: (cardId: string, layout: string) => void;
 
   // Block operations
   setActiveBlock: (blockId: string | null) => void;
-  addBlock: (cardId: string, block: Block, afterBlockId?: string) => void;
+  addBlock: (cardId: string, block: Partial<Block>, afterBlockId?: string) => void;
   updateBlock: (cardId: string, blockId: string, updates: Partial<Block>) => void;
   deleteBlock: (cardId: string, blockId: string) => void;
   reorderBlocks: (cardId: string, fromIndex: number, toIndex: number) => void;
@@ -67,56 +78,56 @@ interface DeckState {
   setGenerationProgress: (progress: GenerationProgress | null) => void;
   appendGeneratedCard: (card: Card) => void;
   clearGeneration: () => void;
+  startGeneration: (outline: OutlineItem[]) => void;
+
+  // Selection
+  selectBlock: (blockId: string, multi?: boolean) => void;
+  clearSelection: () => void;
 }
 
-const generateId = () => crypto.randomUUID();
+const DEFAULT_THEME: ThemeConfig = {
+  id: 'midnight',
+  name: 'Midnight',
+  colors: {
+    background: '#0a0a0f',
+    surface: '#111118',
+    primary: '#6366f1',
+    secondary: '#8b5cf6',
+    accent: '#06b6d4',
+    text_primary: '#ffffff',
+    text_secondary: '#94a3b8',
+    text_muted: '#64748b',
+    border: '#1e293b',
+    success: '#10b981',
+    warning: '#f59e0b',
+    error: '#ef4444',
+  },
+  fonts: {
+    heading: 'Inter',
+    body: 'Inter',
+    mono: 'Fira Code',
+  },
+  mode: 'dark',
+};
 
-const API_BASE = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000';
-
-const generateId = () => crypto.randomUUID();
-
-const createDefaultCard = (layout = 'content'): Card => ({
+const createDefaultCard = (layout = 'full'): Card => ({
   id: generateId(),
   deck_id: '',
   order: 0,
-  layout,
-  title: '',
-  content: '',
+  layout: layout as any,
+  background: { type: 'solid', value: '#0a0a0f' },
+  blocks: [],
   speaker_notes: '',
-  background_image: null,
+  transition: { type: 'fade', duration: 300 },
   metadata: {},
-  is_deleted: false,
-  created_at: new Date().toISOString(),
-  updated_at: new Date().toISOString(),
 });
 
 const createDefaultDeck = (data?: Partial<Deck>): Deck => ({
   id: generateId(),
   user_id: '',
   title: data?.title || 'Untitled Presentation',
-  theme: data?.theme || {
-    id: 'midnight',
-    name: 'Midnight',
-    colors: {
-      background: '#0a0a0f',
-      surface: '#111118',
-      primary: '#6366f1',
-      secondary: '#8b5cf6',
-      accent: '#a78bfa',
-      text_primary: '#ffffff',
-      text_secondary: 'rgba(255,255,255,0.7)',
-      text_muted: 'rgba(255,255,255,0.5)',
-      border: 'rgba(255,255,255,0.1)',
-      success: '#22c55e',
-      warning: '#f59e0b',
-      error: '#ef4444',
-    },
-    fonts: {
-      heading: 'Inter',
-      body: 'Inter',
-      mono: 'JetBrains Mono',
-    },
-  },
+  description: '',
+  theme: data?.theme || DEFAULT_THEME,
   cards: [],
   metadata: {},
   card_count: 0,
@@ -124,6 +135,7 @@ const createDefaultDeck = (data?: Partial<Deck>): Deck => ({
   version: 1,
   created_at: new Date().toISOString(),
   updated_at: new Date().toISOString(),
+  ...data,
 });
 
 export const useDeckStore = create<DeckState>()(
@@ -132,7 +144,6 @@ export const useDeckStore = create<DeckState>()(
       immer((set, get) => ({
         decks: [],
         isLoading: false,
-        currentDeck: null,
         deck: null,
         activeCardId: null,
         activeBlockId: null,
@@ -142,23 +153,20 @@ export const useDeckStore = create<DeckState>()(
         isGenerating: false,
         undoStack: [],
         redoStack: [],
+        autoSaveState: {
+          status: 'saved',
+          lastSavedAt: null,
+          retryCount: 0,
+        },
+        lastSavedVersion: 0,
         canUndo: false,
         canRedo: false,
 
         loadDecks: async () => {
           set({ isLoading: true });
           try {
-            const token = localStorage.getItem('deckforge-auth');
-            const tokenData = token ? JSON.parse(token) : null;
-            const response = await fetch(`${API_BASE}/api/decks`, {
-              headers: tokenData?.state?.token ? { Authorization: `Bearer ${tokenData.state.token}` } : {},
-            });
-            if (response.ok) {
-              const decks = await response.json();
-              set({ decks, isLoading: false });
-            } else {
-              set({ isLoading: false });
-            }
+            const decks = await api.getDecks();
+            set({ decks, isLoading: false });
           } catch {
             set({ isLoading: false });
           }
@@ -167,18 +175,14 @@ export const useDeckStore = create<DeckState>()(
         loadDeck: async (deckId) => {
           set({ isLoading: true });
           try {
-            const token = localStorage.getItem('deckforge-auth');
-            const tokenData = token ? JSON.parse(token) : null;
-            const response = await fetch(`${API_BASE}/api/decks/${deckId}`, {
-              headers: tokenData?.state?.token ? { Authorization: `Bearer ${tokenData.state.token}` } : {},
+            const deck = await api.getDeck(deckId);
+            set({ 
+              deck: deck, 
+              activeCardId: deck.cards?.[0]?.id || deck.slides?.[0]?.id || null,
+              isLoading: false,
+              lastSavedVersion: deck.version || 0,
             });
-            if (response.ok) {
-              const deck = await response.json();
-              set({ currentDeck: deck, deck: deck, isLoading: false });
-              return deck;
-            }
-            set({ isLoading: false });
-            return null;
+            return deck;
           } catch {
             set({ isLoading: false });
             return null;
@@ -187,72 +191,90 @@ export const useDeckStore = create<DeckState>()(
 
         createDeck: (data) => {
           const newDeck = createDefaultDeck(data);
+          const newCard = createDefaultCard('full');
+          newCard.deck_id = newDeck.id;
+          newCard.order = 0;
+          
           set((state) => {
-            state.currentDeck = newDeck;
-            state.deck = newDeck;
-            state.activeCardId = null;
+            state.deck = { ...newDeck, cards: [newCard] };
+            state.activeCardId = newCard.id;
             state.undoStack = [];
             state.redoStack = [];
           });
-          const newCard = createDefaultCard('title');
-          newCard.deck_id = newDeck.id;
-          newCard.order = 0;
-          set((state) => {
-            if (state.currentDeck) {
-              state.currentDeck.cards.push(newCard);
-              state.currentDeck.card_count = 1;
-            }
-            if (state.deck) {
-              state.deck.cards.push(newCard);
-              state.deck.card_count = 1;
-            }
-            state.activeCardId = newCard.id;
-          });
+          
           return newDeck;
         },
 
-        saveDeck: async (deck) => {
+        saveDeck: async (deckToSave) => {
+          const deck = deckToSave || get().deck;
+          if (!deck) return;
+          
+          set((state) => {
+            state.autoSaveState = { ...state.autoSaveState, status: 'saving' };
+          });
+          
           try {
-            const token = localStorage.getItem('deckforge-auth');
-            const tokenData = token ? JSON.parse(token) : null;
-            const response = await fetch(`${API_BASE}/api/decks/${deck.id}`, {
-              method: 'PUT',
-              headers: {
-                'Content-Type': 'application/json',
-                ...(tokenData?.state?.token ? { Authorization: `Bearer ${tokenData.state.token}` } : {}),
-              },
-              body: JSON.stringify(deck),
+            const slides = deck.cards || deck.slides || [];
+            const result = await api.updateDeck(deck.id, {
+              title: deck.title,
+              theme: deck.theme,
+              slides,
+              version: deck.version,
             });
-            if (response.ok) {
-              const savedDeck = await response.json();
+            
+            set((state) => {
+              state.autoSaveState = {
+                status: 'saved',
+                lastSavedAt: new Date(),
+                retryCount: 0,
+              };
+              state.lastSavedVersion = result.version || state.lastSavedVersion + 1;
+              if (state.deck) {
+                state.deck.version = result.version || state.lastSavedVersion;
+              }
+            });
+          } catch (error: any) {
+            if (error.status === 409) {
+              // Version conflict - server has newer version
               set((state) => {
-                state.currentDeck = savedDeck;
-                state.deck = savedDeck;
-                const idx = state.decks.findIndex((d) => d.id === savedDeck.id);
-                if (idx >= 0) {
-                  state.decks[idx] = savedDeck;
-                } else {
-                  state.decks.push(savedDeck);
-                }
+                state.autoSaveState = {
+                  status: 'error',
+                  lastSavedAt: new Date(),
+                  retryCount: 0,
+                };
               });
+              console.error('Version conflict - deck was modified by another session');
+            } else {
+              const retryCount = get().autoSaveState.retryCount + 1;
+              if (retryCount <= 3) {
+                set((state) => {
+                  state.autoSaveState = {
+                    status: 'error',
+                    lastSavedAt: new Date(),
+                    retryCount,
+                  };
+                });
+                // Exponential backoff retry
+                setTimeout(() => get().saveDeck(deck), Math.pow(2, retryCount) * 1000);
+              } else {
+                set((state) => {
+                  state.autoSaveState = {
+                    status: 'error',
+                    lastSavedAt: new Date(),
+                    retryCount: 0,
+                  };
+                });
+              }
             }
-          } catch (error) {
-            console.error('Failed to save deck:', error);
           }
         },
 
         deleteDeck: async (deckId) => {
           try {
-            const token = localStorage.getItem('deckforge-auth');
-            const tokenData = token ? JSON.parse(token) : null;
-            await fetch(`${API_BASE}/api/decks/${deckId}`, {
-              method: 'DELETE',
-              headers: tokenData?.state?.token ? { Authorization: `Bearer ${tokenData.state.token}` } : {},
-            });
+            await api.deleteDeck(deckId);
             set((state) => {
               state.decks = state.decks.filter((d) => d.id !== deckId);
-              if (state.currentDeck?.id === deckId) {
-                state.currentDeck = null;
+              if (state.deck?.id === deckId) {
                 state.deck = null;
               }
             });
@@ -262,153 +284,194 @@ export const useDeckStore = create<DeckState>()(
         },
 
         setDeck: (deck) => set((state) => {
-          state.currentDeck = deck;
           state.deck = deck;
-          state.activeCardId = deck?.cards[0]?.id || null;
+          state.activeCardId = deck?.cards?.[0]?.id || deck?.slides?.[0]?.id || null;
           state.undoStack = [];
           state.redoStack = [];
+          state.lastSavedVersion = deck?.version || 0;
+          state.autoSaveState = {
+            status: 'saved',
+            lastSavedAt: new Date(),
+            retryCount: 0,
+          };
         }),
 
         updateDeckTitle: (title) => set((state) => {
-          if (state.currentDeck) {
-            state.currentDeck.title = title;
-            state.currentDeck.updated_at = new Date().toISOString();
-          }
           if (state.deck) {
             state.deck.title = title;
             state.deck.updated_at = new Date().toISOString();
           }
         }),
 
+        updateTheme: (theme) => set((state) => {
+          if (state.deck) {
+            state.deck.theme = theme;
+          }
+        }),
+
         setActiveCard: (cardId) => set((state) => {
           state.activeCardId = cardId;
           state.activeBlockId = null;
+          state.selectedBlockIds = [];
         }),
 
-        addCard: (layoutOrCard, afterCardId) => {
-          const newCard = typeof layoutOrCard === 'string' 
-            ? createDefaultCard(layoutOrCard) 
-            : layoutOrCard;
+        addCard: (cardData, afterCardId) => {
+          const newCard = createDefaultCard();
+          if (cardData?.layout) newCard.layout = cardData.layout as any;
+          if (cardData?.background) newCard.background = cardData.background as any;
+          if (cardData?.blocks) newCard.blocks = cardData.blocks;
+          if (cardData?.speaker_notes) newCard.speaker_notes = cardData.speaker_notes;
           
           set((state) => {
-            const deck = state.currentDeck || state.deck;
+            const deck = state.deck;
             if (!deck) return;
-            get().saveSnapshot();
-
+            
+            // Support both 'cards' and 'slides' keys
+            const cards = deck.cards || deck.slides || [];
+            
             const insertIndex = afterCardId
-              ? deck.cards.findIndex((c) => c.id === afterCardId) + 1
-              : deck.cards.length;
+              ? cards.findIndex((c) => c.id === afterCardId) + 1
+              : cards.length;
 
             newCard.deck_id = deck.id;
             newCard.order = insertIndex;
-            deck.cards.splice(insertIndex, 0, newCard);
-            deck.cards.forEach((c, i) => { c.order = i; });
-            state.activeCardId = newCard.id;
-            deck.card_count = deck.cards.length;
             
-            if (state.currentDeck) {
-              state.currentDeck = deck;
-            }
-            if (state.deck) {
-              state.deck = deck;
-            }
+            cards.splice(insertIndex, 0, newCard);
+            cards.forEach((c, i) => { c.order = i; });
+            
+            if (deck.cards) deck.cards = cards;
+            else deck.slides = cards;
+            
+            state.activeCardId = newCard.id;
           });
           
           return newCard;
         },
 
         updateCard: (cardId, updates) => set((state) => {
-          const deck = state.currentDeck || state.deck;
+          const deck = state.deck;
           if (!deck) return;
-          const card = deck.cards.find((c) => c.id === cardId);
+          const cards = deck.cards || deck.slides || [];
+          const card = cards.find((c) => c.id === cardId);
           if (card) {
             Object.assign(card, updates);
-            card.updated_at = new Date().toISOString();
           }
         }),
 
         deleteCard: (cardId) => set((state) => {
-          if (!state.deck || state.deck.cards.length <= 1) return;
-          get().saveSnapshot();
-
-          const index = state.deck.cards.findIndex((c) => c.id === cardId);
-          state.deck.cards.splice(index, 1);
-          state.deck.cards.forEach((c, i) => { c.order = i; });
+          const deck = state.deck;
+          if (!deck || (deck.cards || deck.slides || []).length <= 1) return;
+          
+          const cards = deck.cards || deck.slides || [];
+          const index = cards.findIndex((c) => c.id === cardId);
+          cards.splice(index, 1);
+          cards.forEach((c, i) => { c.order = i; });
 
           if (state.activeCardId === cardId) {
-            state.activeCardId = state.deck.cards[Math.min(index, state.deck.cards.length - 1)]?.id || null;
+            state.activeCardId = cards[Math.min(index, cards.length - 1)]?.id || null;
           }
-          state.deck.card_count = state.deck.cards.length;
         }),
 
         reorderCards: (fromIndex, toIndex) => set((state) => {
-          if (!state.deck) return;
-          get().saveSnapshot();
-
-          const [moved] = state.deck.cards.splice(fromIndex, 1);
-          state.deck.cards.splice(toIndex, 0, moved);
-          state.deck.cards.forEach((c, i) => { c.order = i; });
+          const deck = state.deck;
+          if (!deck) return;
+          const cards = deck.cards || deck.slides || [];
+          if (fromIndex === toIndex) return;
+          
+          const [moved] = cards.splice(fromIndex, 1);
+          cards.splice(toIndex, 0, moved);
+          cards.forEach((c, i) => { c.order = i; });
         }),
 
         duplicateCard: (cardId) => set((state) => {
-          if (!state.deck) return;
-          const card = state.deck.cards.find((c) => c.id === cardId);
+          const deck = state.deck;
+          if (!deck) return;
+          const cards = deck.cards || deck.slides || [];
+          const card = cards.find((c) => c.id === cardId);
           if (!card) return;
 
-          get().saveSnapshot();
           const newCard: Card = {
             ...JSON.parse(JSON.stringify(card)),
             id: generateId(),
-            order: card.order + 1,
-            created_at: new Date().toISOString(),
-            updated_at: new Date().toISOString(),
+            blocks: card.blocks.map((b) => ({ ...b, id: generateId() })),
           };
-          newCard.blocks.forEach((b) => {
-            b.id = generateId();
-            b.card_id = newCard.id;
-          });
 
-          state.deck.cards.splice(card.order + 1, 0, newCard);
-          state.deck.cards.forEach((c, i) => { c.order = i; });
+          const index = cards.findIndex((c) => c.id === cardId);
+          cards.splice(index + 1, 0, newCard);
+          cards.forEach((c, i) => { c.order = i; });
           state.activeCardId = newCard.id;
+        }),
+
+        moveCard: (cardId, newIndex) => set((state) => {
+          const deck = state.deck;
+          if (!deck) return;
+          const cards = deck.cards || deck.slides || [];
+          const currentIndex = cards.findIndex((c) => c.id === cardId);
+          if (currentIndex === -1 || currentIndex === newIndex) return;
+
+          const [movedCard] = cards.splice(currentIndex, 1);
+          cards.splice(newIndex, 0, movedCard);
+          cards.forEach((c, i) => { c.order = i; });
+        }),
+
+        setCardLayout: (cardId, layout) => set((state) => {
+          const deck = state.deck;
+          if (!deck) return;
+          const cards = deck.cards || deck.slides || [];
+          const card = cards.find((c) => c.id === cardId);
+          if (card) {
+            card.layout = layout as any;
+          }
         }),
 
         setActiveBlock: (blockId) => set((state) => {
           state.activeBlockId = blockId;
         }),
 
-        addBlock: (cardId, block, afterBlockId) => set((state) => {
-          if (!state.deck) return;
-          const card = state.deck.cards.find((c) => c.id === cardId);
+        addBlock: (cardId, blockData, afterBlockId) => set((state) => {
+          const deck = state.deck;
+          if (!deck) return;
+          const cards = deck.cards || deck.slides || [];
+          const card = cards.find((c) => c.id === cardId);
           if (!card) return;
-          get().saveSnapshot();
 
           const insertIndex = afterBlockId
             ? card.blocks.findIndex((b) => b.id === afterBlockId) + 1
             : card.blocks.length;
 
-          card.blocks.splice(insertIndex, 0, block);
+          const newBlock: Block = {
+            id: generateId(),
+            type: blockData.type || 'text',
+            content: blockData.content || { html: '' },
+            style: blockData.style || { alignment: 'left' },
+            order: insertIndex,
+            ...blockData,
+          };
+
+          card.blocks.splice(insertIndex, 0, newBlock);
           card.blocks.forEach((b, i) => { b.order = i; });
-          state.activeBlockId = block.id;
+          state.activeBlockId = newBlock.id;
         }),
 
         updateBlock: (cardId, blockId, updates) => set((state) => {
-          if (!state.deck) return;
-          const card = state.deck.cards.find((c) => c.id === cardId);
+          const deck = state.deck;
+          if (!deck) return;
+          const cards = deck.cards || deck.slides || [];
+          const card = cards.find((c) => c.id === cardId);
           if (!card) return;
 
           const block = card.blocks.find((b) => b.id === blockId);
-          if (!block) return;
-
-          Object.assign(block, updates);
-          block.updated_at = new Date().toISOString();
+          if (block) {
+            Object.assign(block, updates);
+          }
         }),
 
         deleteBlock: (cardId, blockId) => set((state) => {
-          if (!state.deck) return;
-          const card = state.deck.cards.find((c) => c.id === cardId);
-          if (!card) return;
-          get().saveSnapshot();
+          const deck = state.deck;
+          if (!deck) return;
+          const cards = deck.cards || deck.slides || [];
+          const card = cards.find((c) => c.id === cardId);
+          if (!card || card.blocks.length <= 1) return;
 
           const index = card.blocks.findIndex((b) => b.id === blockId);
           card.blocks.splice(index, 1);
@@ -420,10 +483,11 @@ export const useDeckStore = create<DeckState>()(
         }),
 
         reorderBlocks: (cardId, fromIndex, toIndex) => set((state) => {
-          if (!state.deck) return;
-          const card = state.deck.cards.find((c) => c.id === cardId);
-          if (!card) return;
-          get().saveSnapshot();
+          const deck = state.deck;
+          if (!deck) return;
+          const cards = deck.cards || deck.slides || [];
+          const card = cards.find((c) => c.id === cardId);
+          if (!card || fromIndex === toIndex) return;
 
           const [moved] = card.blocks.splice(fromIndex, 1);
           card.blocks.splice(toIndex, 0, moved);
@@ -431,13 +495,16 @@ export const useDeckStore = create<DeckState>()(
         }),
 
         moveBlockToCard: (blockId, fromCardId, toCardId) => set((state) => {
-          if (!state.deck) return;
-          const fromCard = state.deck.cards.find((c) => c.id === fromCardId);
-          const toCard = state.deck.cards.find((c) => c.id === toCardId);
+          const deck = state.deck;
+          if (!deck || fromCardId === toCardId) return;
+          const cards = deck.cards || deck.slides || [];
+          const fromCard = cards.find((c) => c.id === fromCardId);
+          const toCard = cards.find((c) => c.id === toCardId);
           if (!fromCard || !toCard) return;
-          get().saveSnapshot();
 
           const blockIndex = fromCard.blocks.findIndex((b) => b.id === blockId);
+          if (blockIndex === -1) return;
+
           const [block] = fromCard.blocks.splice(blockIndex, 1);
           block.card_id = toCardId;
           toCard.blocks.push(block);
@@ -458,6 +525,7 @@ export const useDeckStore = create<DeckState>()(
         }),
 
         reorderOutline: (fromIndex, toIndex) => set((state) => {
+          if (fromIndex === toIndex) return;
           const [moved] = state.outline.splice(fromIndex, 1);
           state.outline.splice(toIndex, 0, moved);
           state.outline.forEach((o, i) => { o.order = i; });
@@ -471,33 +539,34 @@ export const useDeckStore = create<DeckState>()(
         }),
 
         saveSnapshot: () => set((state) => {
-          if (!state.deck) return;
-          state.undoStack.push(JSON.parse(JSON.stringify(state.deck)));
+          const deck = state.deck;
+          if (!deck) return;
+          state.undoStack.push(JSON.parse(JSON.stringify(deck)));
           if (state.undoStack.length > 50) state.undoStack.shift();
           state.redoStack = [];
+          state.canUndo = state.undoStack.length > 0;
+          state.canRedo = false;
         }),
 
         undo: () => set((state) => {
-          const deck = state.currentDeck || state.deck;
+          const deck = state.deck;
           if (state.undoStack.length === 0 || !deck) return;
           const current = JSON.parse(JSON.stringify(deck));
           state.redoStack.push(current);
           const previous = state.undoStack.pop()!;
-          state.currentDeck = previous;
           state.deck = previous;
           state.canUndo = state.undoStack.length > 0;
-          state.canRedo = state.redoStack.length > 0;
+          state.canRedo = true;
         }),
 
         redo: () => set((state) => {
-          const deck = state.currentDeck || state.deck;
+          const deck = state.deck;
           if (state.redoStack.length === 0 || !deck) return;
           const current = JSON.parse(JSON.stringify(deck));
           state.undoStack.push(current);
           const next = state.redoStack.pop()!;
-          state.currentDeck = next;
           state.deck = next;
-          state.canUndo = state.undoStack.length > 0;
+          state.canUndo = true;
           state.canRedo = state.redoStack.length > 0;
         }),
 
@@ -508,44 +577,13 @@ export const useDeckStore = create<DeckState>()(
 
         appendGeneratedCard: (card) => set((state) => {
           if (!state.deck) {
-            state.deck = {
-              id: generateId(),
-              user_id: '',
-              title: 'Untitled',
-              theme: {
-                id: 'default',
-                name: 'Default',
-                colors: {
-                  background: '#0f0f1a',
-                  surface: '#1a1a2e',
-                  primary: '#6366f1',
-                  secondary: '#8b5cf6',
-                  accent: '#a78bfa',
-                  text_primary: '#ffffff',
-                  text_secondary: 'rgba(255,255,255,0.7)',
-                  text_muted: 'rgba(255,255,255,0.5)',
-                  border: 'rgba(255,255,255,0.1)',
-                  success: '#22c55e',
-                  warning: '#f59e0b',
-                  error: '#ef4444',
-                },
-                fonts: {
-                  heading: 'Inter',
-                  body: 'Inter',
-                  mono: 'JetBrains Mono',
-                },
-              },
-              cards: [],
-              metadata: {},
-              card_count: 0,
-              is_deleted: false,
-              version: 1,
-              created_at: new Date().toISOString(),
-              updated_at: new Date().toISOString(),
-            };
+            state.deck = createDefaultDeck({ cards: [] });
           }
-          state.deck.cards.push(card);
-          state.deck.card_count = state.deck.cards.length;
+          const cards = state.deck.cards || state.deck.slides || [];
+          cards.push(card);
+          if (state.deck.cards) state.deck.cards = cards;
+          else state.deck.slides = cards;
+          state.activeCardId = card.id;
         }),
 
         clearGeneration: () => set((state) => {
@@ -553,8 +591,187 @@ export const useDeckStore = create<DeckState>()(
           state.isGenerating = false;
           state.outline = [];
         }),
+
+        startGeneration: (outline) => set((state) => {
+          state.outline = outline;
+          state.isGenerating = true;
+          state.generationProgress = {
+            status: 'generating',
+            current_card: 0,
+            total_cards: outline.filter(o => o.enabled).length,
+            message: 'Starting generation...',
+          };
+        }),
+
+        selectBlock: (blockId, multi = false) => set((state) => {
+          if (multi) {
+            if (state.selectedBlockIds.includes(blockId)) {
+              state.selectedBlockIds = state.selectedBlockIds.filter(id => id !== blockId);
+            } else {
+              state.selectedBlockIds.push(blockId);
+            }
+          } else {
+            state.selectedBlockIds = [blockId];
+          }
+        }),
+
+        clearSelection: () => set((state) => {
+          state.selectedBlockIds = [];
+        }),
       })),
       { name: 'deckforge-deck' }
     )
   )
 );
+
+// ─── AUTO-SAVE HOOK ───────────────────────────────────────────────────────────
+
+let saveTimeout: NodeJS.Timeout | null = null;
+
+export function useAutoSave() {
+  const deck = useDeckStore((state) => state.deck);
+  const saveDeck = useDeckStore((state) => state.saveDeck);
+  const autoSaveState = useDeckStore((state) => state.autoSaveState);
+  
+  const triggerAutoSave = () => {
+    if (saveTimeout) {
+      clearTimeout(saveTimeout);
+    }
+    // Debounce: save 1.5 seconds after last change
+    saveTimeout = setTimeout(() => {
+      saveDeck();
+    }, 1500);
+  };
+  
+  // Save before tab close
+  if (typeof window !== 'undefined') {
+    window.addEventListener('beforeunload', (e) => {
+      if (autoSaveState.status === 'saving' || autoSaveState.status === 'unsaved') {
+        e.preventDefault();
+        saveDeck();
+        // Use sendBeacon for synchronous save
+        if (deck) {
+          navigator.sendBeacon(`${import.meta.env.VITE_API_BASE_URL}/api/decks/${deck.id}`, 
+            JSON.stringify({
+              title: deck.title,
+              theme: deck.theme,
+              slides: deck.cards || deck.slides || [],
+            })
+          );
+        }
+      }
+    });
+  }
+  
+  return { triggerAutoSave, autoSaveState, saveDeck };
+}
+
+// ─── GENERATION SERVICE ──────────────────────────────────────────────────────
+
+export async function generateOutline(config: {
+  topic: string;
+  context?: string;
+  num_cards: number;
+  audience: string;
+  style: string;
+  tone: string;
+  model?: string;
+  language?: string;
+}): Promise<OutlineItem[]> {
+  const response = await api.generateOutline(config);
+  return response.outline;
+}
+
+export async function generateCards(
+  outline: OutlineItem[],
+  theme: ThemeConfig,
+  config: {
+    topic: string;
+    context?: string;
+    audience: string;
+    style: string;
+    tone: string;
+    include_images: boolean;
+    include_charts: boolean;
+    include_speaker_notes: boolean;
+  },
+  onProgress?: (progress: GenerationProgress) => void,
+  onCard?: (card: Card) => void,
+  onComplete?: (cards: Card[]) => void,
+  onError?: (error: string) => void
+): Promise<void> {
+  const store = useDeckStore.getState();
+  store.startGeneration(outline);
+  
+  try {
+    const response = await api.generateCards(outline, theme, config);
+    
+    const reader = response.body?.getReader();
+    if (!reader) throw new Error('No response body');
+    
+    const decoder = new TextDecoder();
+    let buffer = '';
+    const allCards: Card[] = [];
+    
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      
+      buffer += decoder.decode(value, { stream: true });
+      
+      const lines = buffer.split('\n');
+      buffer = lines.pop() || '';
+      
+      for (const line of lines) {
+        if (line.startsWith('data: ')) {
+          try {
+            const event = JSON.parse(line.slice(6));
+            
+            switch (event.type) {
+              case 'progress':
+                onProgress?.(event.data);
+                store.setGenerationProgress(event.data);
+                break;
+              case 'card':
+                onCard?.(event.data);
+                store.appendGeneratedCard(event.data);
+                allCards.push(event.data);
+                break;
+              case 'complete':
+                onComplete?.(event.data.cards);
+                store.setGenerationProgress({
+                  status: 'complete',
+                  current_card: event.data.cards.length,
+                  total_cards: event.data.cards.length,
+                  message: 'Generation complete!',
+                });
+                break;
+              case 'error':
+                onError?.(event.data.message);
+                store.setGenerationProgress({
+                  status: 'error',
+                  current_card: 0,
+                  total_cards: 0,
+                  message: event.data.message,
+                });
+                break;
+            }
+          } catch (e) {
+            console.error('Failed to parse SSE event:', e);
+          }
+        }
+      }
+    }
+    
+  } catch (error: any) {
+    const message = error.message || 'Generation failed';
+    onError?.(message);
+    store.setGenerationProgress({
+      status: 'error',
+      current_card: 0,
+      total_cards: 0,
+      message,
+    });
+    throw error;
+  }
+}

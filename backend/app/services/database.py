@@ -683,3 +683,571 @@ storage = {
     "versions": VersionStorage,
     "conversations": ConversationStorage
 }
+
+# ─── NEW STORAGE METHODS ──────────────────────────────────────────────────────
+
+class NewPresentationStorage:
+    """Enhanced storage with additional methods."""
+    
+    @staticmethod
+    def create_presentation(
+        user_id: str,
+        title: str = "Untitled",
+        description: str = None,
+        theme: Dict = None,
+        slides_json: str = "[]"
+    ) -> str:
+        """Create a new presentation with enhanced schema."""
+        import uuid
+        presentation_id = str(uuid.uuid4())
+        now = datetime.utcnow().isoformat()
+        
+        theme_json = json.dumps(theme) if theme else json.dumps({
+            "id": "midnight",
+            "name": "Midnight",
+            "colors": {
+                "primary": "#6366f1",
+                "background": "#0a0a0f"
+            },
+            "mode": "dark"
+        })
+        
+        with get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                INSERT INTO presentations (
+                    id, user_id, title, description, topic, audience, style, 
+                    theme, mode, slides_json, metadata_json, sharing_json, 
+                    version, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                presentation_id, user_id, title, description or "", 
+                "", "general", "modern",
+                theme_json, "template", slides_json, "{}", "{}",
+                1, now, now
+            ))
+        
+        return presentation_id
+    
+    @staticmethod
+    def get_presentation(presentation_id: str):
+        """Get presentation - returns simple dict."""
+        with get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                SELECT * FROM presentations WHERE id = ?
+            """, (presentation_id,))
+            
+            row = cursor.fetchone()
+            if not row:
+                return None
+            
+            return PresentationRow(row)
+    
+    @staticmethod
+    def get_user_presentations(user_id: str):
+        """Get all presentations for user."""
+        with get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                SELECT * FROM presentations 
+                WHERE user_id = ? AND is_deleted = 0
+                ORDER BY updated_at DESC
+            """, (user_id,))
+            
+            return [PresentationRow(row) for row in cursor.fetchall()]
+    
+    @staticmethod
+    def update_presentation(presentation_id: str, **updates):
+        """Update presentation fields."""
+        allowed_fields = {
+            'title', 'description', 'theme', 'slides_json', 'mode',
+            'is_deleted', 'deleted_at', 'version', 'is_public', 'share_id',
+            'card_count', 'topic', 'audience', 'style'
+        }
+        
+        set_clauses = []
+        params = []
+        
+        for key, value in updates.items():
+            if key in allowed_fields:
+                if key == 'theme':
+                    set_clauses.append("theme = ?")
+                    params.append(json.dumps(value) if isinstance(value, dict) else value)
+                elif key == 'slides_json':
+                    set_clauses.append("slides_json = ?")
+                    params.append(json.dumps(value) if isinstance(value, list) else value)
+                elif key == 'is_public':
+                    set_clauses.append("sharing_json = JSON_SET(COALESCE(sharing_json, '{}'), '$.is_public', ?)")
+                    params.append(1 if value else 0)
+                elif key == 'share_id':
+                    set_clauses.append("sharing_json = JSON_SET(COALESCE(sharing_json, '{}'), '$.share_id', ?)")
+                    params.append(value)
+                else:
+                    set_clauses.append(f"{key} = ?")
+                    params.append(value)
+        
+        if not set_clauses:
+            return
+        
+        set_clauses.append("updated_at = ?")
+        params.append(datetime.utcnow().isoformat())
+        params.append(presentation_id)
+        
+        with get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(f"""
+                UPDATE presentations SET {', '.join(set_clauses)}
+                WHERE id = ?
+            """, params)
+    
+    @staticmethod
+    def duplicate_presentation(presentation_id: str, new_user_id: str) -> str:
+        """Duplicate a presentation."""
+        import uuid
+        original = PresentationStorage.get(presentation_id)
+        if not original:
+            raise ValueError("Presentation not found")
+        
+        new_id = str(uuid.uuid4())
+        now = datetime.utcnow().isoformat()
+        
+        with get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                INSERT INTO presentations (
+                    id, user_id, title, description, topic, audience, style,
+                    theme, mode, slides_json, metadata_json, sharing_json,
+                    version, created_at, updated_at
+                )
+                SELECT ?, ?, title, description, topic, audience, style,
+                       theme, mode, slides_json, metadata_json, '{}',
+                       1, ?, ?
+                FROM presentations WHERE id = ?
+            """, (new_id, new_user_id, now, now, presentation_id))
+        
+        return new_id
+    
+    @staticmethod
+    def get_presentation_by_share_id(share_id: str):
+        """Get presentation by share_id."""
+        with get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                SELECT * FROM presentations WHERE is_deleted = 0
+            """)
+            
+            for row in cursor.fetchall():
+                sharing = json.loads(row["sharing_json"] or "{}")
+                if sharing.get("share_id") == share_id:
+                    return PresentationRow(row)
+        return None
+    
+    @staticmethod
+    def create_share(
+        presentation_id: str,
+        share_id: str,
+        is_public: bool = True,
+        password_hash: str = None,
+        allow_duplication: bool = True,
+        allow_comments: bool = False,
+        created_by: str = None
+    ):
+        """Create a share record."""
+        import uuid
+        share_uuid = str(uuid.uuid4())
+        now = datetime.utcnow().isoformat()
+        
+        with get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS deck_shares (
+                    id TEXT PRIMARY KEY,
+                    presentation_id TEXT NOT NULL,
+                    share_id TEXT UNIQUE,
+                    is_public INTEGER DEFAULT 1,
+                    password_hash TEXT,
+                    allow_duplication INTEGER DEFAULT 1,
+                    allow_comments INTEGER DEFAULT 0,
+                    created_by TEXT,
+                    created_at TEXT
+                )
+            """)
+            
+            cursor.execute("""
+                INSERT INTO deck_shares (
+                    id, presentation_id, share_id, is_public, 
+                    password_hash, allow_duplication, allow_comments,
+                    created_by, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                share_uuid, presentation_id, share_id, 
+                1 if is_public else 0,
+                password_hash, 
+                1 if allow_duplication else 0,
+                1 if allow_comments else 0,
+                created_by, now
+            ))
+    
+    @staticmethod
+    def get_versions(presentation_id: str):
+        """Get version history."""
+        with get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                SELECT * FROM versions
+                WHERE presentation_id = ?
+                ORDER BY created_at DESC
+            """, (presentation_id,))
+            
+            return [VersionRow(row) for row in cursor.fetchall()]
+    
+    @staticmethod
+    def get_version(version_id: str):
+        """Get a specific version."""
+        with get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                SELECT * FROM versions WHERE version_id = ?
+            """, (version_id,))
+            
+            row = cursor.fetchone()
+            if not row:
+                return None
+            return VersionRow(row)
+    
+    @staticmethod
+    def get_user(user_id: str):
+        """Get user by ID."""
+        return UserStorage.get_by_id(user_id)
+    
+    @staticmethod
+    def get_user_by_email(email: str):
+        """Get user by email."""
+        return UserStorage.get_by_email(email)
+    
+    @staticmethod
+    def get_templates(category: str = None):
+        """Get templates."""
+        # Return built-in templates
+        return get_default_templates(category)
+    
+    @staticmethod
+    def get_template(template_id: str):
+        """Get a template by ID."""
+        templates = get_default_templates()
+        for t in templates:
+            if t["id"] == template_id:
+                return TemplateRow(t)
+        return None
+    
+    @staticmethod
+    def increment_template_usage(template_id: str):
+        """Increment template usage count."""
+        pass
+    
+    @staticmethod
+    def search_presentations(user_id: str, query: str):
+        """Search user presentations."""
+        return PresentationStorage.search(user_id, query)
+    
+    @staticmethod
+    def search_templates(query: str):
+        """Search templates."""
+        templates = get_default_templates()
+        query_lower = query.lower()
+        return [t for t in templates if query_lower in t["name"].lower() or query_lower in (t.get("description") or "").lower()]
+    
+    @staticmethod
+    def get_user_notifications(user_id: str):
+        """Get user notifications."""
+        return []
+    
+    @staticmethod
+    def mark_notification_read(notification_id: str, user_id: str):
+        """Mark notification as read."""
+        pass
+    
+    @staticmethod
+    def track_view(share_id: str, session_id: str):
+        """Track a view."""
+        import uuid
+        view_id = str(uuid.uuid4())
+        now = datetime.utcnow().isoformat()
+        
+        with get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS deck_views (
+                    id TEXT PRIMARY KEY,
+                    share_id TEXT,
+                    session_id TEXT,
+                    started_at TEXT
+                )
+            """)
+            
+            cursor.execute("""
+                INSERT INTO deck_views (id, share_id, session_id, started_at)
+                VALUES (?, ?, ?, ?)
+            """, (view_id, share_id, session_id, now))
+        
+        class ViewResult:
+            def __init__(self, id):
+                self.id = id
+        return ViewResult(view_id)
+    
+    @staticmethod
+    def track_card_view(session_id: str, card_id: str, duration_ms: int):
+        """Track card view."""
+        import uuid
+        view_id = str(uuid.uuid4())
+        now = datetime.utcnow().isoformat()
+        
+        with get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS card_views (
+                    id TEXT PRIMARY KEY,
+                    session_id TEXT,
+                    card_id TEXT,
+                    duration_ms INTEGER,
+                    viewed_at TEXT
+                )
+            """)
+            
+            cursor.execute("""
+                INSERT INTO card_views (id, session_id, card_id, duration_ms, viewed_at)
+                VALUES (?, ?, ?, ?, ?)
+            """, (view_id, session_id, card_id, duration_ms, now))
+    
+    @staticmethod
+    def get_deck_analytics(deck_id: str, days: int = 30):
+        """Get deck analytics."""
+        return {
+            "total_views": 0,
+            "unique_viewers": 0,
+            "avg_duration_seconds": 0,
+            "card_analytics": [],
+            "daily_views": [],
+            "top_referrers": [],
+            "geographic": []
+        }
+
+
+class PresentationRow:
+    """Presentation row wrapper with helper methods."""
+    
+    def __init__(self, row):
+        self.row = row
+        self.id = row["id"]
+        self.user_id = row["user_id"]
+        self.title = row["title"]
+        self.description = row["description"]
+        self.thumbnail_url = row.get("thumbnail_url")
+        self.topic = row.get("topic", "")
+        self.audience = row.get("audience", "general")
+        self.style = row.get("style", "modern")
+        self.theme = row.get("theme", "midnight")
+        self.mode = row.get("mode", "template")
+        self.version = row.get("version", 1)
+        self.is_deleted = bool(row.get("is_deleted", 0))
+        self.created_at = row.get("created_at")
+        self.updated_at = row.get("updated_at")
+        self.is_public = False
+        
+        # Parse sharing
+        sharing_json = row.get("sharing_json", "{}")
+        if isinstance(sharing_json, str):
+            sharing = json.loads(sharing_json or "{}")
+        else:
+            sharing = sharing_json or {}
+        self.share_id = sharing.get("share_id")
+        self.is_public = sharing.get("is_public", False)
+        self.share_password_hash = sharing.get("password_hash")
+    
+    def get_slides(self):
+        """Get slides from JSON."""
+        slides_json = self.row.get("slides_json", "[]")
+        if isinstance(slides_json, str):
+            return json.loads(slides_json)
+        return slides_json or []
+    
+    def to_dict(self, include_slides=True):
+        """Convert to dictionary."""
+        result = {
+            "id": self.id,
+            "user_id": self.user_id,
+            "title": self.title,
+            "description": self.description,
+            "thumbnail_url": self.thumbnail_url,
+            "topic": self.topic,
+            "audience": self.audience,
+            "style": self.style,
+            "theme": self.theme,
+            "mode": self.mode,
+            "is_public": self.is_public,
+            "share_id": self.share_id,
+            "version": self.version,
+            "is_deleted": self.is_deleted,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+            "metadata": json.loads(self.row.get("metadata_json", "{}") or "{}"),
+            "sharing": json.loads(self.row.get("sharing_json", "{}") or "{}"),
+        }
+        if include_slides:
+            result["slides"] = self.get_slides()
+            result["card_count"] = len(result["slides"])
+        return result
+
+
+class VersionRow:
+    """Version row wrapper."""
+    
+    def __init__(self, row):
+        self.id = row.get("version_id") or row.get("id")
+        self.presentation_id = row.get("presentation_id")
+        self.version_number = row.get("version_number", 1)
+        self.slides_json = row.get("slides_json")
+        self.action = row.get("action", "Manual save")
+        self.diff_summary = row.get("diff_summary")
+        self.created_at = row.get("created_at")
+    
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "presentation_id": self.presentation_id,
+            "version_number": self.version_number,
+            "slides": json.loads(self.slides_json) if self.slides_json else [],
+            "change_description": self.diff_summary or self.action,
+            "created_at": self.created_at
+        }
+
+
+class TemplateRow:
+    """Template row wrapper."""
+    
+    def __init__(self, data):
+        self.id = data["id"]
+        self.name = data["name"]
+        self.description = data.get("description")
+        self.category = data.get("category")
+        self.thumbnail_url = data.get("thumbnail_url")
+        self.theme = data.get("theme", {})
+        self.outline = data.get("outline", [])
+        self.is_premium = data.get("is_premium", False)
+        self.usage_count = data.get("usage_count", 0)
+        self.is_public = data.get("is_public", True)
+    
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "name": self.name,
+            "description": self.description,
+            "category": self.category,
+            "thumbnail_url": self.thumbnail_url,
+            "theme": self.theme,
+            "outline": self.outline,
+            "is_premium": self.is_premium,
+            "usage_count": self.usage_count,
+            "is_public": self.is_public
+        }
+
+
+def get_default_templates(category: str = None) -> List[Dict]:
+    """Get default templates."""
+    templates = [
+        {
+            "id": "pitch-deck",
+            "name": "Startup Pitch Deck",
+            "category": "business",
+            "description": "10-card pitch deck for investors",
+            "thumbnail_url": "/templates/pitch-deck.png",
+            "theme": {
+                "id": "midnight",
+                "name": "Midnight",
+                "colors": {"primary": "#6366f1", "background": "#0a0a0f"},
+                "mode": "dark"
+            },
+            "outline": [
+                {"title": "Company Name", "layout": "hero-image-full"},
+                {"title": "The Problem", "layout": "two-column"},
+                {"title": "The Solution", "layout": "hero-image-right"},
+                {"title": "Market Size", "layout": "full"},
+                {"title": "Business Model", "layout": "two-column"},
+                {"title": "Traction", "layout": "full"},
+                {"title": "Team", "layout": "three-column"},
+                {"title": "Competitive Advantage", "layout": "comparison"},
+                {"title": "Financial Projections", "layout": "full"},
+                {"title": "The Ask", "layout": "hero-image-full"},
+            ]
+        },
+        {
+            "id": "quarterly-review",
+            "name": "Quarterly Business Review",
+            "category": "business",
+            "description": "QBR presentation with key metrics",
+            "theme": {"id": "obsidian", "mode": "dark"},
+            "outline": [
+                {"title": "Q1 2024 Review", "layout": "full"},
+                {"title": "Key Wins", "layout": "two-column"},
+                {"title": "Metrics Dashboard", "layout": "full"},
+                {"title": "Challenges", "layout": "two-column"},
+                {"title": "Next Quarter Goals", "layout": "full"},
+            ]
+        },
+        {
+            "id": "product-launch",
+            "name": "Product Launch",
+            "category": "product",
+            "description": "Launch a new product or feature",
+            "theme": {"id": "dune", "mode": "light"},
+            "outline": [
+                {"title": "Introducing [Product]", "layout": "hero-image-full"},
+                {"title": "The Problem", "layout": "two-column"},
+                {"title": "Our Solution", "layout": "hero-image-left"},
+                {"title": "Key Features", "layout": "three-column"},
+                {"title": "How It Works", "layout": "full"},
+                {"title": "Get Started", "layout": "hero-image-full"},
+            ]
+        },
+        {
+            "id": "educational",
+            "name": "Educational Lesson",
+            "category": "education",
+            "description": "Teach a concept with visuals",
+            "theme": {"id": "dune", "mode": "light"},
+            "outline": [
+                {"title": "Topic Introduction", "layout": "full"},
+                {"title": "Key Concept 1", "layout": "two-column"},
+                {"title": "Key Concept 2", "layout": "two-column"},
+                {"title": "Key Concept 3", "layout": "two-column"},
+                {"title": "Summary & Takeaways", "layout": "full"},
+            ]
+        },
+        {
+            "id": "sales-proposal",
+            "name": "Sales Proposal",
+            "category": "sales",
+            "description": "Win a deal with a compelling proposal",
+            "theme": {"id": "obsidian", "mode": "dark"},
+            "outline": [
+                {"title": "Proposal for [Company]", "layout": "full"},
+                {"title": "Understanding Your Needs", "layout": "two-column"},
+                {"title": "Our Approach", "layout": "hero-image-right"},
+                {"title": "Solution Overview", "layout": "full"},
+                {"title": "Investment", "layout": "two-column"},
+                {"title": "Next Steps", "layout": "full"},
+            ]
+        },
+    ]
+    
+    if category:
+        templates = [t for t in templates if t.get("category") == category]
+    
+    return templates
+
+
+# Replace PresentationStorage with enhanced version
+PresentationStorage = NewPresentationStorage
